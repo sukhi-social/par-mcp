@@ -1,37 +1,8 @@
 # par-mcp
 
-[Par](https://github.com/par-team/par-lang) で [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) サーバーを書くためのライブラリです。
-
-- トランスポート: **stdio** と **Streamable HTTP**（ステートレス、JSON 応答）
-- 対応プロトコル版: `2025-11-25`, `2025-06-18`, `2025-03-26`
-- v1 の機能: `initialize` / `ping` / `tools/list` / `tools/call`（テキスト結果）
-
-> Par は実験的な言語で、リリースもバージョン固定もありません。
-> 動作確認は par-lang `5a96833`（2026-12-02 の main）で行っています。
-
-## 使い方
-
-`Par.toml`:
-
-```toml
-[package]
-name = "my-server"
-
-[dependencies]
-mcp = "github.com/sukhi-social/par-mcp"   # またはローカルパス "../par-mcp"
-```
-
-`src/Main.par`:
+Write [Model Context Protocol](https://modelcontextprotocol.io/) servers in [Par](https://github.com/par-team/par-lang), and let Claude and other AI clients use your Par code as tools.
 
 ```par
-module Main
-
-import {
-  @core/Json
-  @mcp/Mcp
-  @mcp/Stdio
-}
-
 def Echo = Mcp.TextTool(
   "echo", "Returns the given text unchanged.",
   Mcp.Schema(*(("text") Mcp.StringProp("Text to echo back"))),
@@ -41,89 +12,187 @@ def Echo = Mcp.TextTool(
 def Main : ! = Stdio.Serve(Mcp.Server("echo-server", "0.1.0", *(Echo)))
 ```
 
-ツールのハンドラーは `box [Json] Try<String, String>` です。引数は `@core/Json` の `Json.Format`
-（`Json.Field`, `Json.And` など）でパースします。`.err message` を返すと、プロトコルエラーではなく
-`isError: true` のツール結果としてクライアントに返ります（モデルが読んで自分で直せるようにするためです）。
+> **Status: experimental, like Par itself.** Par has no releases and no dependency versioning, so
+> this library tracks Par's `main` branch. Last verified against par-lang
+> [`5a96833`](https://github.com/par-team/par-lang/commit/5a96833) (2026-12-02).
+> If something doesn't compile on a newer Par, please open an issue.
 
-HTTP で提供する場合は `Stdio.Serve(server)` を `HttpTransport.Serve(server, "127.0.0.1:8080")` に置き換えるだけです。
+## Is this for you?
+
+| You want to… | Go to |
+|---|---|
+| Try it in five minutes | [Quickstart](#quickstart) |
+| Write your own tools | [Writing tools](#writing-tools) |
+| Use it from Claude Code or Claude Desktop | [Connecting a client](#connecting-a-client) |
+| Serve it over the network, with OAuth | [Choosing a transport](#choosing-a-transport) |
+| Reuse code written in Haskell, Racket, or another language | [Other languages](#working-with-other-languages) |
+| Know what's supported before you commit | [What's supported](#whats-supported) |
+| Fix something that behaves strangely | [Gotchas](#gotchas) |
+
+## Quickstart
+
+**1. Install Par.** There are no prebuilt binaries yet, so you build it from source. You need a Rust toolchain, and the build takes a few minutes.
+
+```bash
+git clone https://github.com/par-team/par-lang
+cd par-lang && cargo install --path .
+```
+
+**2. Run the example server** and talk to it by hand. Each line on stdin is one JSON-RPC message.
+
+```bash
+git clone https://github.com/sukhi-social/par-mcp
+cd par-mcp
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":40}}}' \
+  | par run --package examples/echo
+```
+
+The second response contains `"text":"42"`.
+
+**3. Use it from your own package.** Add the dependency to `Par.toml`, then run `par add` to fetch it:
+
+```toml
+[dependencies]
+mcp = "github.com/sukhi-social/par-mcp"
+```
+
+## Writing tools
+
+A tool has a name, a description, a JSON Schema for its arguments, and a handler.
+
+```par
+import {
+  @core/Json
+  @core/Try
+  @mcp/JsonText
+  @mcp/Mcp
+}
+
+def Add = Mcp.TextTool(
+  "add", "Adds two numbers.",
+  Mcp.Schema(*(("a") Mcp.NumberProp("First number"), ("b") Mcp.NumberProp("Second number"))),
+  box [args] Json.Object(Json.Field("a", Json.Number)->Json.And(Json.Field("b", Json.Number)))
+    .parse(args)
+    ->Try.Map(box [(b) a] JsonText.Number(a + b)),
+)
+```
+
+- **Parse arguments with `@core/Json` formats** (`Json.Field`, `Json.And`, `Json.OptionalField`, …). You don't need a separate validation layer.
+- **Return `.err message` for errors.** The client receives a tool result with `isError: true` instead of a protocol error, so the model can read the message and retry. A missing argument produces a precise message such as `.text: missing` with no extra code.
+- **Need to know who is calling?** Use `Mcp.ToolWithMeta`, whose handler also receives the request's `_meta`, and read the caller with `Mcp.Caller(meta)`. That information is only trustworthy behind the [gateway](#choosing-a-transport). See `examples/gateway-demo`.
+
+## Connecting a client
+
+Claude Code:
+
+```bash
+claude mcp add par-echo -- par run --package /absolute/path/to/par-mcp/examples/echo
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "par-echo": {
+      "command": "par",
+      "args": ["run", "--package", "/absolute/path/to/par-mcp/examples/echo"]
+    }
+  }
+}
+```
+
+To poke at a server interactively, use [MCP Inspector](https://github.com/modelcontextprotocol/inspector):
+
+```bash
+npx @modelcontextprotocol/inspector --cli par run --package examples/echo --method tools/list
+```
+
+## Choosing a transport
+
+| Situation | Use | Notes |
+|---|---|---|
+| A local client starts your server (Claude Code, Claude Desktop) | `Stdio.Serve(server)` | The simplest option, and right in most cases |
+| HTTP on your own machine | `HttpTransport.Serve(server, "127.0.0.1:8080")` | Stateless Streamable HTTP at `/mcp`. Rejects non-local `Origin`s and unknown `MCP-Protocol-Version`s |
+| **Anything reachable by other people** | [`gateway/`](gateway/README.md) + `Stdio.Serve` | Adds OAuth 2.1 and JWT verification |
+
+**Don't expose `HttpTransport` to the internet directly.** Par's HTTP server has no TLS and no cryptography, so it can neither terminate HTTPS nor verify a JWT signature. `gateway/` fills that gap. It is a small Go program built on the official [Go SDK](https://github.com/modelcontextprotocol/go-sdk), and it:
+
+- runs your Par server as a child process over stdio;
+- acts as an OAuth 2.1 resource server: it serves RFC 9728 metadata, answers `401` or `403` with `WWW-Authenticate`, and checks the token's signature, issuer, audience (RFC 8707), expiry, and scopes against your authorization server's JWKS;
+- passes the verified caller to Par in `_meta`, and never forwards the token itself.
+
+```bash
+cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
+./par-mcp-gateway -resource https://mcp.example.com/mcp -issuer https://auth.example.com \
+  -scopes mcp:tools -- par run --package ../examples/gateway-demo
+```
+
+`gateway/README.md` explains how to try it locally with the bundled test-only authorization server.
+
+## Working with other languages
+
+Par has no FFI and can't start processes, but it can speak HTTP and stdio. Both directions work, and `examples/polyglot` demonstrates each:
+
+- **Par calls another language.** `Remote.Tool(name, description, schema, url)` sends the tool's arguments as JSON in a POST to `url` and returns the response body as the result. In the example, `factor` is implemented in Racket (`web-server`) and `fib` in Haskell (`warp`).
+- **Another language calls Par.** Start the Par server as a child process and speak JSON-RPC over its stdin and stdout. `examples/polyglot/clients/racket-client.rkt` does this from Racket.
+
+## What's supported
+
+| Area | Status |
+|---|---|
+| Protocol versions | `2025-11-25`, `2025-06-18`, `2025-03-26` (`2026-07-28` clients still work through the gateway) |
+| Lifecycle | `initialize`, `notifications/initialized`, `ping` |
+| Tools | `tools/list`, `tools/call`, text content, `isError` results |
+| Resources, prompts, image content | Not yet |
+| Transports | stdio, stateless Streamable HTTP (JSON responses, no SSE or sessions) |
+| Authorization | Through `gateway/` (JWT via JWKS). Token introspection is not implemented yet |
+| Concurrency | stdio handles one request at a time |
+
+## Gotchas
+
+Things that surprised us while building this:
+
+- **`@core/Json.Encode` writes `7` as `7.0`.** That breaks JSON-RPC ids for strictly typed clients. Use `JsonText.Encode` and `JsonText.Number` instead; this library uses them internally.
+- **Large integers lose precision.** Par's JSON numbers are floats, so return big values such as IDs, money, or `fib(100)` as strings.
+- **Nothing but protocol messages may go to stdout.** `Stdio.Serve` writes only responses there, so log to `Os.Stderr`. Avoid `Console.print` in a stdio server, because it writes to stdout and doesn't flush.
+- **`Http.Fetch` sends request bodies with `Transfer-Encoding: chunked`.** The server behind `Remote.Tool` must accept chunked bodies. Warp and Racket's `web-server` do; Python's `http.server` does not.
+- **Dependencies always track `main`.** `par add` fetches the latest commit with no pinning, so expect occasional breakage.
 
 ## API
 
-| モジュール | 名前 | 説明 |
+| Module | Name | Purpose |
 |---|---|---|
-| `Mcp` | `Server(name, version, tools)` / `ServerWithInstructions(...)` | サーバー定義 |
-| | `TextTool(name, description, schema, handler)` | テキストを返すツール |
-| | `ToolWithMeta(...)`, `Caller(meta)` | `_meta` を受け取るツール／ゲートウェイが渡した呼び出し元を読む |
-| | `Tool(...)` | `List<Content>` を返すツール |
-| | `Schema(props)`, `StringProp(desc)`, `NumberProp(desc)`, `Obj(pairs)` | JSON Schema / JSON の組み立て |
-| | `Handle(server, json)` / `HandleText(server, text)` | トランスポート非依存のディスパッチャ（純粋関数） |
-| `Stdio` | `Serve(server)` | 1行1メッセージ。stdout には応答以外を書きません |
-| `HttpTransport` | `Serve(server, address)` / `ServeWithOrigins(server, address, origins)` | `POST /mcp`。下記参照 |
-| `Remote` | `Tool(name, description, schema, url)` / `PostJson(url, json)` | 引数を JSON で HTTP POST し、応答本文を結果として返すツール（他言語で実装する用） |
-| `JsonText` | `Encode(json)`, `Number(float)` | 整数を `7.0` ではなく `7` と出す JSON エンコーダー |
+| `Mcp` | `Server`, `ServerWithInstructions` | Define a server |
+| | `TextTool`, `Tool`, `ToolWithMeta` | Define tools (text result / content list / with `_meta`) |
+| | `Schema`, `StringProp`, `NumberProp`, `Obj` | Build JSON Schemas and JSON objects |
+| | `Caller`, `CallerKey` | Read the caller the gateway put in `_meta` |
+| | `Handle`, `HandleText` | Transport-independent, pure dispatcher (one message in, optional response out) |
+| `Stdio` | `Serve` | Serve over stdin and stdout |
+| `HttpTransport` | `Serve`, `ServeWithOrigins` | Serve over stateless Streamable HTTP |
+| `Remote` | `Tool`, `PostJson` | Tools implemented behind an HTTP endpoint |
+| `JsonText` | `Encode`, `Number` | JSON encoding that keeps integers as integers |
 
-### HTTP の挙動
+Run `par doc` inside a package that depends on par-mcp to browse the full documentation.
 
-- `POST /mcp`: リクエストには `200 application/json`、通知と応答には `202`
-- `GET` / `DELETE /mcp`: `405`（SSE ストリームもセッションも持ちません）
-- `Origin` ヘッダーがあり、ローカルでも許可リストにもない場合: `403`（DNS rebinding 対策）
-- 対応外の `MCP-Protocol-Version`: `400`
+## Repository layout
 
-## サンプルと Claude Code への登録
-
-```bash
-par run --package examples/echo          # stdio: echo / add ツール
-par run --package examples/http          # http://127.0.0.1:8765/mcp
+```
+src/        the Par library (Mcp, Stdio, HttpTransport, Remote, JsonText)
+tests/      par test suite for the library
+examples/   echo, http, polyglot (Racket + Haskell), gateway-demo
+gateway/    OAuth gateway in Go, with end-to-end tests
 ```
 
-```bash
-claude mcp add par-echo -- par run --package /path/to/par-mcp/examples/echo
-```
+## Testing
 
 ```bash
-claude mcp add --transport http par-http http://127.0.0.1:8765/mcp
+cd tests && par test        # library tests
+cd gateway && go test ./... # gateway end-to-end tests (needs `par` on PATH)
 ```
 
-## 他の言語とつなぐ（`examples/polyglot`）
-
-Par には FFI もプロセス起動もありませんが、HTTP と stdio は使えます。
-
-- **Par → 他言語**: `Remote.Tool` でツールの中身を HTTP サービスに任せる。
-  `examples/polyglot` では `factor` を Racket（`racket/server.rkt`, web-server）、`fib` を Haskell（`haskell/Server.hs`, warp）で実装しています。
-- **他言語 → Par**: Par の MCP サーバーを子プロセスとして起動し、stdio で JSON-RPC を話す。
-  `examples/polyglot/clients/racket-client.rkt` が Racket からの例です。
-
-```bash
-racket examples/polyglot/racket/server.rkt &                 # :8771
-ghc -O -o fib-server examples/polyglot/haskell/Server.hs && ./fib-server &   # :8772
-par run --package examples/polyglot                          # stdio の MCP サーバー
-racket examples/polyglot/clients/racket-client.rkt examples/echo
-```
-
-注意:
-- Par の `Http.Fetch` は本文を `Transfer-Encoding: chunked` で送ります。受け側のサーバーが chunked に対応している必要があります（warp と Racket web-server は対応、Python の `http.server` は非対応）。
-- 大きな整数は文字列でやり取りしてください（Par の JSON 数値は Float です）。
-- HTTP サービスは Par とは別に起動しておく必要があります。
-
-## OAuth で保護して公開する（`gateway/`）
-
-`gateway/` は Go 公式 SDK で書いたゲートウェイです。Par の stdio サーバーを子プロセスとして起動し、
-OAuth 2.1 のリソースサーバー（メタデータ、401/403、JWT 検証）として HTTP で公開します。
-検証済みの呼び出し元は `_meta` で Par に渡るので、`Mcp.ToolWithMeta` と `Mcp.Caller` で読めます。詳しくは `gateway/README.md` を参照してください。
-
-## テスト
-
-```bash
-cd tests && par test
-```
-
-## 既知の制限（v2 候補）
-
-- resources / prompts / 画像コンテンツは未対応
-- stdio ではリクエストを1件ずつ処理します
-- HTTP は SSE 応答・`Mcp-Session-Id` なし
-- `@core/Json` の数値は Float のみなので、2^53 を超える整数は精度が落ちます
-
-## ライセンス
+## License
 
 [Blue Oak Model License 1.0.0](LICENSE.md)
