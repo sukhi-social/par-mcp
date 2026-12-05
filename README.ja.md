@@ -111,13 +111,15 @@ racket examples/polyglot/clients/racket-client.rkt examples/echo
 注意:
 - Par の `Http.Fetch` は本文を `Transfer-Encoding: chunked` で送ります。受け側のサーバーが chunked に対応している必要があります（warp と Racket web-server は対応、Python の `http.server` は非対応）。
 - 大きな整数は文字列でやり取りしてください（Par の JSON 数値は Float です）。
+- `Http.Fetch` は 10 秒間何も届かないと諦めます（接続・読み込みのタイムアウトが固定）。gateway の host API は 5 秒ごとに改行を送ってこれを避けています。
 - HTTP サービスは Par とは別に起動しておく必要があります。
 
 ## OAuth で保護して公開する（`gateway/`）
 
 `gateway/` は Go 公式 SDK で書いたゲートウェイです。Par の stdio サーバーを子プロセスとして起動し、
 OAuth 2.1 のリソースサーバー（メタデータ、401/403、JWT 検証。Go から使えば `Config.Verifier` で opaque トークンなど任意の検証に差し替え可）として HTTP で公開します。
-検証済みの呼び出し元は `_meta` で Par に渡るので、`Mcp.ToolWithMeta` と `Mcp.Caller` で読めます。詳しくは `gateway/README.md` を参照してください。
+検証済みの呼び出し元は `_meta` で Par に渡るので、`Mcp.ToolWithMeta` と `Mcp.Caller` で読めます。
+落ちたバックエンドは起動し直します。host API を有効にすると、Par のツールから `Host` モジュールで別のバックエンドのツールを（同じ呼び出し元として）呼んだり、`root` の下のパスを安全に解決したり、全バックエンドで共有するロックを取ったりできます（`examples/flow`）。詳しくは `gateway/README.md` を参照してください。
 
 ## テスト
 

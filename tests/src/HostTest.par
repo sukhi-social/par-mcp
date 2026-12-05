@@ -1,0 +1,33 @@
+module HostTest
+
+import {
+  @core/List
+  @core/String
+  @core/Test
+  @core/Try
+  @mcp/Host
+  @mcp/Mcp
+}
+
+dec Show : [Try<String, List<Mcp.Content>>] String
+def Show = [result] result.case {
+  .ok content => `ok ${String.Join(List.Map(content, box [c] c.case { .text t => t }), "|")}`,
+  .err e => `err ${e}`,
+}
+
+def TestParseResponse : [Test] ! = [test] do {
+  test
+    .check("text content", Show(Host.ParseResponse(200,
+      `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}`)) == "ok a|b")
+    .check("isError false", Show(Host.ParseResponse(200,
+      `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"a"}],"isError":false}}`)) == "ok a")
+    .check("tool error", Show(Host.ParseResponse(200,
+      `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"boom"}],"isError":true}}`)) == "err boom")
+    .check("non-text content is skipped", Show(Host.ParseResponse(200,
+      `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"image","data":"x"},{"type":"text","text":"t"}]}}`)) == "ok t")
+    .check("protocol error", Show(Host.ParseResponse(200,
+      `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown tool"}}`)) == "err host API: unknown tool")
+    .check("keep-alive newlines before the body", Show(Host.ParseResponse(200,
+      "\n\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"late\"}]}}")) == "ok late")
+    .check("HTTP error", Show(Host.ParseResponse(401, "invalid token")) == "err host API: HTTP 401: invalid token")
+} in !

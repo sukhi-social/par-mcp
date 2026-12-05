@@ -1,0 +1,58 @@
+module Main
+
+// Tools that use the gateway's host API (run with HostAPI on). See gateway.json.
+
+import {
+  @basic/Os
+  @core/Json
+  @core/Nat
+  @core/String
+  @core/Try
+  @mcp/Host
+  @mcp/Mcp
+  @mcp/Stdio
+}
+
+// Calls any tool the gateway knows, including those of other backends, as
+// the same caller. A flow is a chain of such calls.
+def Relay = Mcp.ToolWithMeta(
+  "relay", "Calls another tool through the gateway and returns its text.",
+  Mcp.Schema(*(
+    ("tool") Mcp.StringProp("Name of the tool to call"),
+    ("arguments") Mcp.Obj(*(("type") .string "object", ("description") .string "Its arguments")),
+  )),
+  box [meta, args] Json.Object(
+    Json.Field("tool", Json.String)->Json.And(Json.Field("arguments", Json.Any))
+  ).parse(args).case {
+    .err e => .err e,
+    .ok (arguments) tool => Host.CallText(meta, tool, arguments)->Try.Map(box [text] *(.text text)),
+  },
+)
+
+// Read-modify-write of a file under a lock, so concurrent calls (from any
+// backend) don't lose updates. Every step matches the previous step's result
+// (`let try`) before it runs, which is what keeps them in order.
+def Count = Mcp.ToolWithMeta(
+  "count", "Adds one to a named counter kept in a file and returns the new value.",
+  Mcp.Schema(*(("name") Mcp.StringProp("Counter name (letters and digits)"))),
+  box [meta, args] catch e => .err e in do {
+    let try name = Json.Object(Json.Field("name", Json.String)).parse(args)
+    let try lease = Host.Lock(meta, `counter:${name}`)
+    let try file = Host.ResolvePath(meta, `${name}.count`)
+    let try n = ReadCount(file)
+    let try _ = Os.WriteFile(Os.Path(file), `#{n + 1}`)
+    let try _ = Host.Unlock(meta, lease)
+  } in .ok *(.text `#{n + 1}`),
+)
+
+dec ReadCount : [String] Try<String, Nat>
+def ReadCount = [file] if {
+  Os.Exists(Os.Path(file)) => catch e => .err e in do {
+    let try bytes = Os.ReadFile(Os.Path(file))
+    let try json = Json.Decode(String.FromBytes(bytes))
+    let try n = Json.Nat.parse(json)
+  } in .ok n,
+  else => .ok 0,
+}
+
+def Main : ! = Stdio.Serve(Mcp.Server("par-flow", "0.1.0", *(Relay, Count)))

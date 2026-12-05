@@ -19,15 +19,14 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -87,6 +86,15 @@ type Config struct {
 	// Scopes are required on every request. ScopesSupported is advertised in the metadata.
 	Scopes          []string
 	ScopesSupported []string
+	// HostAPI lets backends call back into the gateway while they handle a
+	// call: to call any other backend's tool (as the same caller), to resolve
+	// paths under Root, and to take named locks. Each forwarded call carries a
+	// loopback URL and a token valid only until that call returns, in _meta
+	// under HostKey.
+	HostAPI bool
+	// Root is the directory that the host API's host.resolve_path resolves
+	// relative paths under. Empty disables host.resolve_path.
+	Root string
 	// HTTPClient is used for discovery and JWKS fetches. Defaults to http.DefaultClient.
 	HTTPClient *http.Client
 	Logger     *slog.Logger
@@ -94,11 +102,23 @@ type Config struct {
 
 // Gateway is a running gateway.
 type Gateway struct {
-	cfg      Config
-	name     string
-	sessions []*mcp.ClientSession
-	server   *mcp.Server
-	handler  http.Handler
+	cfg     Config
+	name    string
+	client  *mcp.Client
+	relay   *progressRelay
+	server  *mcp.Server
+	host    *host // nil unless Config.HostAPI
+	handler http.Handler
+
+	// life is cancelled by Close; it bounds restarts.
+	life     context.Context
+	stop     context.CancelFunc
+	closing  atomic.Bool
+	watchers sync.WaitGroup
+
+	mu       sync.Mutex // guards backends' tool registrations and owner
+	backends []*backend
+	owner    map[string]*backend // client-visible tool name -> backend
 }
 
 // New starts every backend, mirrors their tools and builds the HTTP handler.
@@ -132,7 +152,15 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 		}
 	}
 
-	g := &Gateway{cfg: cfg}
+	g := &Gateway{cfg: cfg, owner: map[string]*backend{}}
+	g.life, g.stop = context.WithCancel(context.WithoutCancel(ctx))
+	if cfg.HostAPI {
+		h, err := newHost(g, cfg.Root)
+		if err != nil {
+			return nil, err
+		}
+		g.host = h
+	}
 	if err := g.start(ctx); err != nil {
 		g.Close()
 		return nil, err
@@ -161,91 +189,8 @@ func jwtVerifier(ctx context.Context, cfg *Config) (auth.TokenVerifier, error) {
 	return verifier.Verify, nil
 }
 
-// start connects to every backend and registers their tools on one server.
-func (g *Gateway) start(ctx context.Context) error {
-	cfg := g.cfg
-	relay := newProgressRelay(cfg.Logger)
-	client := mcp.NewClient(&mcp.Implementation{Name: "par-mcp-gateway", Version: "0.1.0"}, &mcp.ClientOptions{
-		ProgressNotificationHandler: relay.deliver,
-	})
-
-	type mirrored struct {
-		tool    *mcp.Tool
-		handler mcp.ToolHandler
-	}
-	var tools []mirrored
-	owner := map[string]string{} // client-visible tool name -> backend name
-	var instructions []string
-	var first *mcp.InitializeResult
-
-	for _, b := range cfg.Backends {
-		cmd := exec.Command(b.Command[0], b.Command[1:]...)
-		cmd.Dir = b.Dir
-		cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-		if err != nil {
-			return fmt.Errorf("gateway: starting backend %q: %w", b.Name, err)
-		}
-		g.sessions = append(g.sessions, cs)
-
-		info := cs.InitializeResult()
-		if first == nil {
-			first = info
-		}
-		if info.Instructions != "" {
-			instructions = append(instructions, info.Instructions)
-		}
-		for tool, err := range cs.Tools(ctx, nil) {
-			if err != nil {
-				return fmt.Errorf("gateway: listing tools of backend %q: %w", b.Name, err)
-			}
-			original := tool.Name
-			visible := *tool
-			visible.Name = b.ToolPrefix + original
-			if other, dup := owner[visible.Name]; dup {
-				return fmt.Errorf("gateway: tool %q is provided by both %q and %q; set toolPrefix on one of them", visible.Name, other, b.Name)
-			}
-			owner[visible.Name] = b.Name
-			tools = append(tools, mirrored{&visible, relay.forward(cs, original)})
-			cfg.Logger.Info("mirrored tool", "name", visible.Name, "backend", b.Name)
-		}
-	}
-
-	name, version := cfg.Name, cfg.Version
-	if name == "" {
-		name = first.ServerInfo.Name
-	}
-	if version == "" {
-		version = first.ServerInfo.Version
-	}
-	g.name = name
-	g.server = mcp.NewServer(&mcp.Implementation{Name: name, Version: version}, &mcp.ServerOptions{
-		Instructions: strings.Join(instructions, "\n\n"),
-		Logger:       cfg.Logger,
-	})
-	for _, t := range tools {
-		g.server.AddTool(t.tool, t.handler)
-	}
-	return nil
-}
-
 // Handler serves /mcp and the protected resource metadata.
 func (g *Gateway) Handler() http.Handler { return g.handler }
-
-// Close stops every backend, in parallel: each gets its stdin closed and a
-// few seconds to exit before the SDK terminates it.
-func (g *Gateway) Close() error {
-	errs := make([]error, len(g.sessions))
-	var wg sync.WaitGroup
-	for i, cs := range g.sessions {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = cs.Close()
-		}()
-	}
-	wg.Wait()
-	return errors.Join(errs...)
-}
 
 func (g *Gateway) buildHandler(verify auth.TokenVerifier) http.Handler {
 	resource, _ := url.Parse(g.cfg.Resource)
@@ -339,37 +284,5 @@ func (r *progressRelay) deliver(_ context.Context, req *mcp.ProgressNotification
 		Message:       req.Params.Message,
 	}); err != nil {
 		r.logger.Warn("relaying progress", "err", err)
-	}
-}
-
-// forward relays a tools/call to a backend. It replaces any client-supplied identity
-// in _meta with the one verified by the gateway, and swaps the client's
-// progress token for one the relay can map back.
-func (r *progressRelay) forward(par *mcp.ClientSession, name string) mcp.ToolHandler {
-	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		meta := mcp.Meta{}
-		for k, v := range req.Params.Meta {
-			meta[k] = v
-		}
-		delete(meta, MetaKey) // never trust the client for this key
-		delete(meta, "progressToken")
-		if ti := req.Extra.TokenInfo; ti != nil {
-			scopes := ti.Scopes
-			if scopes == nil {
-				scopes = []string{}
-			}
-			meta[MetaKey] = map[string]any{"sub": ti.UserID, "scopes": scopes}
-		}
-		if token := req.Params.Meta["progressToken"]; token != nil {
-			parToken, done := r.register(progressTarget{ctx: ctx, session: req.Session, token: token})
-			defer done()
-			meta["progressToken"] = parToken
-		}
-
-		var args any
-		if len(req.Params.Arguments) > 0 {
-			args = json.RawMessage(req.Params.Arguments)
-		}
-		return par.CallTool(ctx, &mcp.CallToolParams{Meta: meta, Name: name, Arguments: args})
 	}
 }

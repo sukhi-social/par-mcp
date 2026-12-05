@@ -1,0 +1,5 @@
+[package]
+name = "flow"
+
+[dependencies]
+mcp = "../.."

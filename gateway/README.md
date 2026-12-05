@@ -72,6 +72,61 @@ runner など、Par 以外の言語（Rust、Ruby、Racket、Rhombus など）�
 - サンドボックス（Landlock など）は各 runner 側の責任です。gateway は起動と転送だけを行います
 - 動く例は `examples/runners/`（Ruby と Racket の最小サーバー＋ `gateway.json`）にあります
 
+### 落ちたバックエンドの立て直し
+
+バックエンドのプロセスが終了すると、ゲートウェイが起動し直します。
+
+- 待ち時間は 0.1 秒から始まり、起動後 10 秒以内にまた落ちるたびに倍になります（上限 30 秒）。10 秒以上動いてから落ちた場合は 0.1 秒に戻ります
+- 起動し直したらツール一覧を取り直し、増えたツールは追加、消えたツールは削除します。クライアントには次の `tools/list` で反映されます
+- 落ちた瞬間に実行中だった呼び出しはエラーになります。起動し直している間の呼び出しは、すぐに `isError: true`（「restarting」）で返ります
+- 他のバックエンドには影響しません
+
+## host API（バックエンドからゲートウェイを呼ぶ）
+
+`"hostApi": true`（Go では `Config.HostAPI`）にすると、バックエンドはツール呼び出しを処理している間、ゲートウェイを呼び返せます。Par の flow から、Rust や Ruby で書いた別のバックエンドのツールを呼ぶための仕組みです。
+
+```json
+{
+  "servers": [
+    {"name": "flow", "command": ["par", "run", "--package", "."]},
+    {"name": "ruby", "command": ["ruby", "../runners/server.rb"], "toolPrefix": "ruby_"}
+  ],
+  "hostApi": true,
+  "root": "data"
+}
+```
+
+転送される各呼び出しの `_meta["io.github.par-mcp/host"]` に `{"url", "token"}` が入ります。`url` はループバック上のステートレスな Streamable HTTP の MCP エンドポイント（応答は JSON）、`token` はその呼び出しが終わるまでだけ有効な bearer トークンです。そこに `tools/call` を送ると、次のものが呼べます。
+
+| ツール | 内容 |
+|---|---|
+| どのバックエンドのツールでも（クライアントに見える名前で） | **同じ呼び出し元として**呼ぶ。呼ばれた側の `_meta` にも同じ caller が入る |
+| `host.resolve_path` `{"path"}` | `root` の下の相対パスを絶対パスにする。`..` やシンボリックリンクで `root` の外に出るパスは拒否する（`root` 未設定なら無効） |
+| `host.lock` `{"name", "waitSeconds"?}` | 名前付きロックを取り、lease を返す。全バックエンドで共有。既定で 30 秒まで待つ |
+| `host.unlock` `{"lease"}` | lease を返す。返し忘れても、ロックを取った呼び出しが終わった時点で解放する |
+
+Par からは `Host` モジュールで使えます（`examples/flow`）。
+
+```par
+def Count = Mcp.ToolWithMeta("count", "...", schema, box [meta, args] catch e => .err e in do {
+  let try name = Json.Object(Json.Field("name", Json.String)).parse(args)
+  let try lease = Host.Lock(meta, `counter:${name}`)
+  let try file = Host.ResolvePath(meta, `${name}.count`)
+  let try n = ReadCount(file)
+  let try _ = Os.WriteFile(Os.Path(file), `#{n + 1}`)
+  let try _ = Host.Unlock(meta, lease)
+} in .ok *(.text `#{n + 1}`))
+```
+
+各手順は `let try` で前の結果に一致させてから進むので、「ロック → 読む → 書く → 解放」の順番が保たれます。`Host.CallText(meta, "ruby_run", args)` で別のバックエンドのツールを呼べます。
+
+- トークンは呼び出しごとに新しく作り、その呼び出しが返ると無効になる。バックエンドが呼び出し元を偽ることはできない
+- 入れ子は `MaxCallDepth`（8 段）まで。循環してもそこで止まる
+- 時間のかかる呼び出しには、5 秒ごとに改行を送って接続を保つ（Par の `Http.Fetch` は 10 秒間何も届かないと諦めるため）。その場合 HTTP ステータスは常に 200 で、エラーは JSON-RPC の本文で返る
+- 自分がすでに持っているロックを取ろうとすると、自分を待つことになる（再入不可）
+- `host.resolve_path` の確認と、その後のファイル操作の間にシンボリックリンクが作られることは防げない
+- host API 経由の呼び出しでは progress は中継しない
+
 ## 使い方
 
 ```bash
@@ -105,12 +160,14 @@ npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8080/mcp --transport 
 go test ./...    # par が PATH にあること。モック認可サーバーと本物の Par プロセスで E2E を実行
 ```
 
-検証している項目: メタデータ／トークンなし・壊れたトークン・audience 違い・期限切れ・署名の偽造 → 401、スコープ不足 → 403、正常系での tools/list と tools/call、`_meta` による成りすましの防止、長い呼び出しの最中に他の呼び出しが待たされないこと、progress がクライアントのトークンで順番どおり届くこと、Par のバックグラウンドワーカーが動き続けること、ゲートウェイを閉じると Par が SIGTERM を待たずに終了すること、Par・Ruby・Racket の3つのサーバーを束ねたときの一覧と転送、ツール名の衝突が起動時エラーになること。
+検証している項目（host API と立て直し）: Par のツールから Ruby のツールを同じ呼び出し元として呼べること、同じ Par プロセスのツールも呼べること、入れ子の上限、8 並列の read-modify-write がロックで失われないこと、`root` の外に出るパスの拒否、12 秒かかる呼び出しが Par の 10 秒タイムアウトを越えて返ること、呼び出しが終わるとトークンと lease が無効になること、落ちたバックエンドが起動し直してツール一覧が更新されること、実行中の呼び出しがあっても `Close` がすぐ終わること。
+
+検証している項目（認可と転送）: メタデータ／トークンなし・壊れたトークン・audience 違い・期限切れ・署名の偽造 → 401、スコープ不足 → 403、正常系での tools/list と tools/call、`_meta` による成りすましの防止、長い呼び出しの最中に他の呼び出しが待たされないこと、progress がクライアントのトークンで順番どおり届くこと、Par のバックグラウンドワーカーが動き続けること、ゲートウェイを閉じると Par が SIGTERM を待たずに終了すること、Par・Ruby・Racket の3つのサーバーを束ねたときの一覧と転送、ツール名の衝突が起動時エラーになること。
 
 ## 既知の制限
 
-- ツール一覧は起動時に1回だけ取得する（バックエンドのツールを変えたらゲートウェイを再起動する）
-- バックエンドが落ちても再起動しない。そのバックエンドのツール呼び出しはエラーになる
+- ツール一覧は起動時と、バックエンドを起動し直したときに取得する（動いているバックエンドの `list_changed` 通知には追従しない）
 - 結果の直前に送られた最後の progress 通知が欠けることがある（Go SDK が通知と応答を並行に処理するため。完了後の progress は送れないので捨てる）
 - 転送するのは tools のみ（resources / prompts は Par 側が未対応）
-- トークンイントロスペクション（不透明なトークン）は未対応。必要なら `auth.TokenVerifier` を差し替える
+- トークンイントロスペクションは組み込みでは持たない。`Config.Verifier` で差し替える
+- キャンセルは中継しない（クライアントの `notifications/cancelled` はバックエンドに届かない）

@@ -1,0 +1,9 @@
+{
+  "name": "flow-demo",
+  "servers": [
+    {"name": "flow", "command": ["par", "run", "--package", "."]},
+    {"name": "ruby", "command": ["ruby", "../runners/server.rb"], "toolPrefix": "ruby_"}
+  ],
+  "hostApi": true,
+  "root": "data"
+}

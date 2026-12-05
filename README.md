@@ -161,7 +161,9 @@ npx @modelcontextprotocol/inspector --cli par run --package examples/echo --meth
 - acts as an OAuth 2.1 resource server: it serves RFC 9728 metadata, answers `401` or `403` with `WWW-Authenticate`, and checks the token's signature, issuer, audience (RFC 8707), expiry, and scopes against your authorization server's JWKS;
 - accepts other kinds of token, such as opaque tokens checked by introspection or a database lookup, if you plug in your own verifier (`Config.Verifier`, when used as a Go library);
 - passes the verified caller to Par in `_meta`, and never forwards the token itself;
-- can front several stdio servers at once, such as runners written in Rust, Ruby, or Racket, and present them as one tool list (`-config gateway.json`; see `examples/runners`).
+- can front several stdio servers at once, such as runners written in Rust, Ruby, or Racket, and present them as one tool list (`-config gateway.json`; see `examples/runners`);
+- restarts a backend that exits, with backoff, and refreshes its tools;
+- optionally lets backends call back while handling a call (the *host API*): call any other backend's tool as the same caller, resolve paths safely under a root directory, and take locks shared by all backends. In Par, use the `Host` module; see `examples/flow`.
 
 ```bash
 cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
@@ -175,7 +177,7 @@ cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
 
 Par has no FFI and can't start processes, but it can speak HTTP and stdio. There are three ways to combine it with other languages:
 
-- **Side by side behind the gateway.** Write the other component as its own stdio MCP server, in any language, and list it next to your Par server in the gateway's config. Clients see one combined tool list. `examples/runners` does this with Ruby and Racket. This is the simplest option when the other component is itself a tool.
+- **Side by side behind the gateway.** Write the other component as its own stdio MCP server, in any language, and list it next to your Par server in the gateway's config. Clients see one combined tool list. `examples/runners` does this with Ruby and Racket. This is the simplest option when the other component is itself a tool. With the host API on, a Par tool can also call those tools itself, for example to run a flow that spans backends (`Host.CallText(meta, "ruby_run", args)`; see `examples/flow`).
 
 The other two are demonstrated in `examples/polyglot`:
 
@@ -193,7 +195,8 @@ The other two are demonstrated in `examples/polyglot`:
 | Transports | stdio, stateless Streamable HTTP (JSON responses, no SSE or sessions). The gateway adds SSE, which streams progress |
 | Authorization | Through `gateway/`: JWT via JWKS built in, or any token with a custom `Config.Verifier` (e.g. introspection), which you write in Go |
 | Background work | `Worker`s run alongside stdio requests and stop cooperatively at shutdown |
-| Concurrency | stdio handles requests concurrently and writes output as soon as it's ready. `HttpTransport` is not yet verified under concurrent load. Cancellation (`notifications/cancelled`) is ignored |
+| Calling other tools | Through the gateway's host API (`Host`): other backends' tools, path resolution under a root, shared locks |
+| Concurrency | stdio handles requests concurrently and writes output as soon as it's ready, including while a tool waits on HTTP or a timer. `HttpTransport` is not yet verified under concurrent load. Cancellation (`notifications/cancelled`) is ignored |
 
 ## Gotchas
 
@@ -206,6 +209,7 @@ Things that surprised us while building this:
 - **Par evaluates concurrently, so `let` doesn't wait.** In `let state = step(state)` followed by another action, that action can run before `step` finishes. To sequence, match on the result: `step(state).case { ... }` runs its branches only once the result exists.
 - **An effect with only constant arguments can run just once.** In a function body, `Time.Sleep(Time.Second)` may be evaluated once and shared by every call, so only the first call sleeps. Make the effect depend on an argument, or put it in a loop body. `Worker.Every` does the latter.
 - **Through the gateway, the last progress notification can be dropped.** The Go SDK processes notifications concurrently with responses, so a progress message sent just before the result can arrive after the call has completed. It is then discarded, since progress must not follow completion. Earlier messages arrive in order.
+- **`Http.Fetch` gives up after 10 seconds without a byte.** Par's HTTP client has fixed connect and read timeouts. The gateway's host API works around this for slow tools by sending a newline every 5 seconds; other endpoints you call from Par need to answer, or start streaming, within 10 seconds.
 - **Dependencies always track `main`.** `par add` fetches the latest commit with no pinning, so expect occasional breakage.
 
 ## API
@@ -223,6 +227,7 @@ Things that surprised us while building this:
 | `Worker` | `Loop`, `Every`, `Step` | Background work that stops cooperatively |
 | `HttpTransport` | `Serve`, `ServeWithOrigins` | Serve over stateless Streamable HTTP |
 | `Remote` | `Tool`, `PostJson` | Tools implemented behind an HTTP endpoint |
+| `Host` | `Call`, `CallText`, `ResolvePath`, `Lock`, `Unlock` | Call back into the gateway while handling a call (host API) |
 | `JsonText` | `Encode`, `Number` | JSON encoding that keeps integers as integers |
 
 Run `par doc` inside a package that depends on par-mcp to browse the full documentation.
@@ -230,9 +235,10 @@ Run `par doc` inside a package that depends on par-mcp to browse the full docume
 ## Repository layout
 
 ```
-src/        the Par library (Mcp, Stdio, Worker, HttpTransport, Remote, JsonText)
+src/        the Par library (Mcp, Stdio, Worker, HttpTransport, Remote, Host, JsonText)
 tests/      par test suite for the library
-examples/   echo, http, polyglot (Racket + Haskell), gateway-demo, runners (Ruby + Racket behind the gateway)
+examples/   echo, http, polyglot (Racket + Haskell), gateway-demo, runners (Ruby + Racket behind the gateway),
+            flow (Par calling a Ruby tool, locks and paths through the host API)
 gateway/    OAuth gateway in Go, with end-to-end tests
 ```
 

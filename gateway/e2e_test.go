@@ -61,10 +61,12 @@ func setupWith(t *testing.T, cfg gateway.Config) (string, *mockas.Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { g.Close() })
 	gwTS.Config.Handler = g.Handler()
 	gwTS.Start()
 	t.Cleanup(gwTS.Close)
+	// Runs before gwTS.Close, which waits for in-flight requests: stopping
+	// the backends first ends them even if a test failed mid-call.
+	t.Cleanup(func() { g.Close() })
 	return cfg.Resource, as
 }
 
