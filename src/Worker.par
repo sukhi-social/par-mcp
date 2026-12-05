@@ -1,0 +1,101 @@
+// Background work that runs alongside a server: clocks, long-polls, event
+// listeners. Pass workers to `Stdio.ServeWith`.
+//
+// A worker shares results with tools through `@core/Cell`: it updates a cell,
+// and tools read it. (Through the gateway, the HTTP side is stateless, so
+// messages sent outside a request couldn't reach the client anyway.)
+//
+// Workers stop cooperatively. After each step a worker reaches a checkpoint,
+// where the server either resumes it or stops it. When stdin closes, the
+// server finishes the requests in flight and stops every worker at its next
+// checkpoint, so a step should not take much longer than you are willing to
+// wait at shutdown.
+//
+// ```par
+// def Main : ! = do {
+//   let ticks = Cell.Cell(0)
+// } in Stdio.ServeWith(Server(ticks), *(Worker.Every(Time.Second, 0, box [n] do {
+//   let _ = Cell.Set(ticks, n + 1)
+// } in .continue {n + 1})))
+// ```
+//
+// Caution: inside a `box`, an expression that doesn't depend on the box's
+// argument may be evaluated only once and shared between calls. For example,
+// `box [n] Time.Sleep(Time.Second).case { ... }` sleeps on the first call only.
+// Make effects that must repeat depend on the argument, or use `Every`.
+export module Worker
+
+import {
+  @core/Time
+}
+
+export {
+  // A background worker: a sequence of steps, each ending at a checkpoint.
+  type Worker = recursive either {
+    .end!,
+    .checkpoint choice {
+      .resume => self,
+      .stop* => !,
+    },
+  }
+
+  // The outcome of one step: continue with a new state, or finish the worker.
+  type Step<s> = either {
+    .continue s,
+    .finish!,
+  }
+
+  // Runs `step` again and again, threading a state through. Each call is one
+  // step; the checkpoint comes only after the step has finished. Runs until
+  // the step finishes the worker or the server stops it.
+  dec Loop : [<s: drop> s, box [s] Step<s>] Worker
+
+  // Like `Loop`, but sleeps for `interval` before each step.
+  dec Every : [Time.Duration, <s: drop> s, box [s] Step<s>] Worker
+}
+
+// An endless driver for `.unfounded`: workers run until they're stopped.
+dec Driver : recursive !
+def Driver = !
+
+def Loop = [<s: drop> state, step] chan worker {
+  Driver.unfounded
+  // Matching on the step's outcome makes the checkpoint wait for the step.
+  let outcome = step(state)
+  outcome.case {
+    .finish! => {
+      worker.end
+      worker!
+    }
+    .continue state => {
+      worker.checkpoint
+      worker.case {
+        .resume => { Driver.loop }
+        .stop* => { worker! }
+      }
+    }
+  }
+}
+
+// The sleep lives in the loop body rather than in a box, so it runs on every
+// iteration instead of being shared.
+def Every = [interval, <s: drop> state, step] chan worker {
+  Driver.unfounded
+  Time.Sleep(interval).case {
+    .elapsed! => {}
+  }
+  let outcome = step(state)
+  outcome.case {
+    .finish! => {
+      worker.end
+      worker!
+    }
+    .continue state => {
+      worker.checkpoint
+      worker.case {
+        .resume => { Driver.loop }
+        .stop* => { worker! }
+      }
+    }
+  }
+}

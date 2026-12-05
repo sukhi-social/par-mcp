@@ -45,6 +45,8 @@ def Main : ! = Stdio.Serve(Mcp.Server("echo-server", "0.1.0", *(Echo)))
 
 時間のかかるツールは `Mcp.StreamingTool` で作ります。ハンドラーが返す `Run` は、`.progress(message)` を何回か出してから `.done result` で終わります。クライアントが `progressToken` を付けていれば、各 `.progress` が `notifications/progress` として送られます。呼び出しは並行に処理されるので、遅い呼び出しが他を止めることはありません（`examples/gateway-demo` の `wait` を参照）。
 
+時計・long-poll・イベントの受信など、裏で動き続ける処理は `Worker`（`Worker.Loop` / `Worker.Every`）として `Stdio.ServeWith` に渡します。ツールとは `@core/Cell` で状態を共有します。stdin が閉じると、実行中のリクエストを最後まで処理し、各ワーカーを次のチェックポイントで止めてから終了します（`examples/gateway-demo` の `ticks` を参照）。
+
 ツールのハンドラーは `box [Json] Try<String, String>` です。引数は `@core/Json` の `Json.Format`
 （`Json.Field`, `Json.And` など）でパースします。`.err message` を返すと、プロトコルエラーではなく
 `isError: true` のツール結果としてクライアントに返ります（モデルが読んで自分で直せるようにするためです）。

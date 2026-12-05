@@ -5,39 +5,70 @@
 // output is written in the order it becomes ready. A tool that waits for a
 // minute doesn't hold up anyone else's requests, and its progress
 // notifications are written while it runs.
+//
+// `ServeWith` also runs background workers (see `Worker`). When stdin closes,
+// the server finishes the requests in flight, stops each worker at its next
+// checkpoint, and exits.
 export module Stdio
 
 import {
   @basic/Os
   @core/List
+  @core/Bool
   @core/Stream
   @core/String
   Mcp
+  Worker
 }
 
 export {
   // Serves `server` until stdin ends and every running request has finished.
   dec Serve : [Mcp.Server] !
+
+  // Like `Serve`, also running `workers` in the background until shutdown.
+  dec ServeWith : [Mcp.Server, List<Worker>] !
 }
 
 // Concurrent output producers, in the "fan" shape that `poll` can serve:
-// `.spawn` adds a producer, `.out` is one line to write, `.end` finishes one.
+// `.spawn` adds a producer, `.out` is one line to write, `.end` finishes one,
+// `.closed` says stdin has ended, and `.checkpoint` is a worker between steps.
 type Fan = recursive either {
   .end!,
+  .closed!,
   .spawn(self) self,
   .out(String) self,
+  .checkpoint choice {
+    .resume => self,
+    .stop* => !,
+  },
 }
 
-def Serve = [server] chan exit {
+def Serve = [server] ServeWith(server, *())
+
+def ServeWith = [server, workers] chan exit {
   let out = Os.Stdout
-  poll(Requests(server, Os.Stdin->String.ParseReader->String.Lines)) {
+  let stopping: Bool = .false!
+  poll(Requests(server, Os.Stdin->String.ParseReader->String.Lines), Workers(workers)) {
     fan => {
       fan.case {
         .end! => { submit() }
+        .closed! => {
+          let stopping: Bool = .true!
+          submit()
+        }
         .spawn(task) rest => { submit(task, rest) }
         .out(line) rest => {
           let out = Emit(out, line)
           submit(rest)
+        }
+        .checkpoint worker => {
+          if {
+            stopping => {
+              worker.stop
+              submit()
+            }
+            else => { submit(worker.resume) }
+          }
         }
       }
     }
@@ -52,8 +83,23 @@ def Serve = [server] chan exit {
 // Reading the next line doesn't wait for earlier tasks.
 dec Requests : [Mcp.Server, Stream<Os.Error, String>] Fan
 def Requests = [server, lines] lines.begin.next.case {
-  .end _ => .end!,
+  .end _ => .closed!,
   .item(line) lines => .spawn(Lines(Mcp.HandleLine(server, line))) lines.loop,
+}
+
+dec Workers : [List<Worker>] Fan
+def Workers = [workers] workers.begin.case {
+  .end! => .end!,
+  .item(worker) rest => .spawn(FanWorker(worker)) rest.loop,
+}
+
+dec FanWorker : [Worker] Fan
+def FanWorker = [worker] worker.begin.case {
+  .end! => .end!,
+  .checkpoint worker => .checkpoint case {
+    .resume => worker.resume.loop,
+    .stop* => worker.stop,
+  },
 }
 
 dec Lines : [List<String>] Fan

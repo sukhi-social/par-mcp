@@ -1,6 +1,7 @@
 module Main
 
 import {
+  @core/Cell
   @core/Json
   @core/List
   @core/Nat
@@ -8,6 +9,7 @@ import {
   @core/Time
   @mcp/Mcp
   @mcp/Stdio
+  @mcp/Worker
 }
 
 def Echo = Mcp.TextTool(
@@ -34,17 +36,36 @@ def Wait = Mcp.StreamingTool(
     .err e => .done .err e,
     .ok seconds => if {
       seconds > 55 => .done .err "seconds must be at most 55",
-      else => Ticks(seconds),
+      else => WaitSteps(seconds),
     },
   },
 )
 
-dec Ticks : [Nat] Mcp.Run
-def Ticks = [total] Nat.Range(1, total + 1).begin.case {
+dec WaitSteps : [Nat] Mcp.Run
+def WaitSteps = [total] Nat.Range(1, total + 1).begin.case {
   .end! => .done .ok *(.text `Waited #{total} seconds.`),
   .item(i) rest => Time.Sleep(Time.Second).case {
     .elapsed! => .progress(`#{i}/#{total} seconds`) rest.loop,
   },
 }
 
-def Main : ! = Stdio.Serve(Mcp.Server("par-gateway-demo", "0.1.0", *(Echo, WhoAmI, Wait)))
+// A background clock (think: a watch that fires on a schedule). It runs for the
+// server's whole life and shares its count with tools through a cell.
+dec Clock : [Cell<Nat>] Worker
+def Clock = [ticks] Worker.Every(Time.Second, 0, box [n] do {
+  let _ = Cell.Set(ticks, n + 1)
+} in .continue {n + 1})
+
+dec Ticks : [Cell<Nat>] Mcp.Tool
+def Ticks = [ticks] Mcp.TextTool(
+  "ticks", "How many seconds the background clock has counted since the server started.",
+  Mcp.Schema(*()),
+  box [_] .ok `The clock has ticked #{Cell.Get(ticks)} times.`,
+)
+
+def Main : ! = do {
+  let ticks = Cell.Cell(0)
+} in Stdio.ServeWith(
+  Mcp.Server("par-gateway-demo", "0.1.0", *(Echo, WhoAmI, Wait, Ticks(ticks))),
+  *(Clock(ticks)),
+)
