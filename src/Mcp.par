@@ -42,13 +42,27 @@ export {
   // - `.description` — what the tool does, for the model.
   // - `.inputSchema` — JSON Schema of the `arguments` object.
   // - `.call(meta, arguments)` — runs the tool. `meta` is the request's
-  //   `_meta` object (`{}` if absent). `.err message` is reported to the
-  //   client as a tool result with `isError: true`, not as a protocol error.
+  //   `_meta` object (`{}` if absent). The returned `Run` may report progress
+  //   before its result. `.err message` is reported to the client as a tool
+  //   result with `isError: true`, not as a protocol error.
   type Tool = box choice {
     .name => String,
     .description => String,
     .inputSchema => Json,
-    .call(Json, Json) => Try<String, List<Content>>,
+    .call(Json, Json) => Run,
+  }
+
+  // A running tool call: zero or more progress messages, then the result.
+  //
+  // Each `.progress(message)` becomes a `notifications/progress` message when the
+  // client asked for progress (a `progressToken` in the request's `_meta`); the
+  // progress value counts up from 1. Progress also tells clients the call is
+  // still alive, so long waits should report it periodically.
+  //
+  // Calls run concurrently on stdio: a slow `Run` doesn't delay other requests.
+  type Run = recursive either {
+    .progress(String) self,
+    .done Try<String, List<Content>>,
   }
 
   // A server description.
@@ -80,6 +94,9 @@ export {
   // Only trust it when the server is reachable solely through such a gateway.
   dec Caller : [Json] Option<(String) List<String>>
 
+  // Builds a tool whose handler returns a `Run`, so it can report progress.
+  dec StreamingTool : [String, String, Json, box [Json, Json] Run] Tool
+
   // Builds a tool whose handler returns a single text result.
   dec TextTool : [String, String, Json, box [Json] Try<String, String>] Tool
 
@@ -107,6 +124,15 @@ export {
 
   // Like `Handle`, but on JSON text. Invalid JSON yields a parse error response.
   dec HandleText : [Server, String] Option<String>
+
+  // All messages to send for one incoming message, in order: progress
+  // notifications as they happen, then the response (if any). The list is
+  // produced incrementally, so each item can be sent as soon as it exists.
+  dec Messages : [Server, Json] List<Json>
+
+  // Like `Messages`, but on JSON text, with each message encoded.
+  // A blank line yields nothing; invalid JSON yields a parse error response.
+  dec HandleLine : [Server, String] List<String>
 }
 
 def Server = [name, version, tools] box case {
@@ -127,10 +153,17 @@ def Tool = [name, description, schema, handler] box case {
   .name => name,
   .description => description,
   .inputSchema => schema,
-  .call(_, args) => handler(args),
+  .call(_, args) => .done handler(args),
 }
 
 def ToolWithMeta = [name, description, schema, handler] box case {
+  .name => name,
+  .description => description,
+  .inputSchema => schema,
+  .call(meta, args) => .done handler(meta, args),
+}
+
+def StreamingTool = [name, description, schema, handler] box case {
   .name => name,
   .description => description,
   .inputSchema => schema,
@@ -165,28 +198,35 @@ def SupportedVersions = *("2025-11-25", "2025-06-18", "2025-03-26")
 
 def IsSupportedVersion = [version] List.Any(SupportedVersions, box [v] v == version)
 
-def HandleText = [server, text] Json.Decode(text).case {
-  .ok json => Handle(server, json)->Option.Map(box [response] JsonText.Encode(response)),
-  .err e => .some JsonText.Encode(Error(.null!, -32700, `Parse error: ${e}`)),
+def HandleText = [server, text] List.Last(HandleLine(server, text))
+
+def Handle = [server, json] List.Last(Messages(server, json))
+
+def HandleLine = [server, text] if {
+  String.Trim(text) == "" => .end!,
+  else => Json.Decode(text).case {
+    .ok json => List.Map(Messages(server, json), box [message] JsonText.Encode(message)),
+    .err e => *(JsonText.Encode(Error(.null!, -32700, `Parse error: ${e}`))),
+  },
 }
 
-def Handle = [server, json] json.case {
+def Messages = [server, json] json.case {
   .object o => o.get("method").case {
     .some m => m.case {
       .string method => o.get("id").case {
-        .none! => .none!,  // notification: nothing to answer
-        .some id => .some Dispatch(server, id, method, o.get("params")),
+        .none! => .end!,  // notification: nothing to answer
+        .some id => Dispatch(server, id, method, o.get("params")),
       },
-      else _ => .some Error(IdOf(o.get("id")), -32600, "Invalid Request: method must be a string"),
+      else _ => *(Error(IdOf(o.get("id")), -32600, "Invalid Request: method must be a string")),
     },
     // A response from the client (to a request we never send) or garbage.
     .none! => if {
-      o.get("result") is .some _ => .none!,
-      o.get("error") is .some _ => .none!,
-      else => .some Error(IdOf(o.get("id")), -32600, "Invalid Request: missing method"),
+      o.get("result") is .some _ => .end!,
+      o.get("error") is .some _ => .end!,
+      else => *(Error(IdOf(o.get("id")), -32600, "Invalid Request: missing method")),
     },
   },
-  else _ => .some Error(.null!, -32600, "Invalid Request: expected an object"),
+  else _ => *(Error(.null!, -32600, "Invalid Request: expected an object")),
 }
 
 dec IdOf : [Option<Json>] Json
@@ -195,13 +235,13 @@ def IdOf = [id] id.case {
   .none! => .null!,
 }
 
-dec Dispatch : [Server, Json, String, Option<Json>] Json
+dec Dispatch : [Server, Json, String, Option<Json>] List<Json>
 def Dispatch = [server, id, method, params] if {
-  method == "initialize" => Result(id, Initialize(server, params)),
-  method == "ping" => Result(id, Obj(*())),
-  method == "tools/list" => Result(id, ToolsList(server)),
+  method == "initialize" => *(Result(id, Initialize(server, params))),
+  method == "ping" => *(Result(id, Obj(*()))),
+  method == "tools/list" => *(Result(id, ToolsList(server))),
   method == "tools/call" => ToolsCall(server, id, params),
-  else => Error(id, -32601, `Method not found: ${method}`),
+  else => *(Error(id, -32601, `Method not found: ${method}`)),
 }
 
 dec Initialize : [Server, Option<Json>] Json
@@ -240,26 +280,57 @@ def ToolsList = [server] Obj(*(("tools") .list List.Map(server.tools, box [tool]
   ("inputSchema") tool.inputSchema,
 )))))
 
-dec ToolsCall : [Server, Json, Option<Json>] Json
+dec ToolsCall : [Server, Json, Option<Json>] List<Json>
 def ToolsCall = [server, id, params] params.case {
-  .none! => Error(id, -32602, "Invalid params: missing params"),
+  .none! => *(Error(id, -32602, "Invalid params: missing params")),
   .some p => Json.Object(
     Json.Field("name", Json.String)
       ->Json.And(Json.OptionalField("arguments", Json.Any))
       ->Json.And(Json.OptionalField("_meta", Json.Any))
   ).parse(p).case {
-    .err e => Error(id, -32602, `Invalid params: ${e}`),
+    .err e => *(Error(id, -32602, `Invalid params: ${e}`)),
     .ok (meta) found => let (args) name = found in List.Find(server.tools, box [tool] tool.name == name).case {
-      .none! => Error(id, -32602, `Unknown tool: ${name}`),
-      .some tool => Result(id, CallResult(tool.call(meta.case {
-        .some m => m,
-        .none! => Obj(*()),
-      }, args.case {
+      .none! => *(Error(id, -32602, `Unknown tool: ${name}`)),
+      .some tool => do {
+        let meta = meta.case {
+          .some m => m,
+          .none! => Obj(*()),
+        }
+      } in RunMessages(id, ProgressToken(meta), tool.call(meta, args.case {
         .some a => a,
         .none! => Obj(*()),
-      }))),
+      })),
     },
   },
+}
+
+// The client's progress token, if it asked for progress.
+dec ProgressToken : [Json] Option<Json>
+def ProgressToken = [meta] Json.Object(Json.OptionalField("progressToken", Json.Any)).parse(meta).case {
+  .ok token => token,
+  .err _ => .none!,
+}
+
+// Turns a running call into progress notifications followed by the response.
+dec RunMessages : [Json, Option<Json>, Run] List<Json>
+def RunMessages = [id, token, run] do {
+  let count = 0
+} in run.begin.case {
+  .progress(message) run => do {
+    count += 1
+  } in token.case {
+    .some t => .item(Obj(*(
+      ("jsonrpc") .string "2.0",
+      ("method") .string "notifications/progress",
+      ("params") Obj(*(
+        ("progressToken") t,
+        ("progress") .number Float.FromInt(count),
+        ("message") .string message,
+      )),
+    ))) run.loop,
+    .none! => run.loop,
+  },
+  .done result => *(Result(id, CallResult(result))),
 }
 
 dec CallResult : [Try<String, List<Content>>] Json

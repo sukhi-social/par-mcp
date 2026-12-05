@@ -3,11 +3,13 @@ package gateway_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -159,7 +161,7 @@ func TestToolsThroughGateway(t *testing.T) {
 		}
 		names = append(names, tool.Name)
 	}
-	if strings.Join(names, ",") != "echo,whoami" {
+	if strings.Join(names, ",") != "echo,wait,whoami" {
 		t.Errorf("tools = %v", names)
 	}
 
@@ -182,5 +184,84 @@ func TestToolsThroughGateway(t *testing.T) {
 	spoof := mcp.Meta{gateway.MetaKey: map[string]any{"sub": "mallory", "scopes": []string{"admin"}}}
 	if got := text(&mcp.CallToolParams{Name: "whoami", Meta: spoof}); got != want {
 		t.Errorf("spoofed whoami = %q", got)
+	}
+}
+
+// A long call reports progress through the gateway with the client's own token,
+// and doesn't hold up other calls on the same Par process.
+func TestLongCallProgressAndConcurrency(t *testing.T) {
+	resource, as := setup(t)
+	tok, _ := as.Mint("alice", resource, []string{"mcp:tools"}, time.Hour)
+
+	var mu sync.Mutex
+	var progress []*mcp.ProgressNotificationParams
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "e2e", Version: "0"}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			mu.Lock()
+			progress = append(progress, req.Params)
+			mu.Unlock()
+		},
+	})
+	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   resource,
+		HTTPClient: &http.Client{Transport: bearer{tok}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	type outcome struct {
+		res *mcp.CallToolResult
+		err error
+		at  time.Duration
+	}
+	start := time.Now()
+	waited := make(chan outcome, 1)
+	go func() {
+		params := &mcp.CallToolParams{Name: "wait", Arguments: map[string]any{"seconds": 3}}
+		params.SetProgressToken("client-token-42")
+		res, err := cs.CallTool(ctx, params)
+		waited <- outcome{res, err, time.Since(start)}
+	}()
+
+	time.Sleep(300 * time.Millisecond) // let the wait start first
+	echoStart := time.Now()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "not blocked"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(echoStart); d > 1500*time.Millisecond {
+		t.Errorf("echo took %v while wait was running; calls are being serialized", d)
+	}
+	if got := res.Content[0].(*mcp.TextContent).Text; got != "not blocked" {
+		t.Errorf("echo = %q", got)
+	}
+
+	w := <-waited
+	if w.err != nil {
+		t.Fatal(w.err)
+	}
+	if got := w.res.Content[0].(*mcp.TextContent).Text; got != "Waited 3 seconds." {
+		t.Errorf("wait = %q", got)
+	}
+	if w.at < 3*time.Second {
+		t.Errorf("wait returned after %v, before 3s", w.at)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// The SDK handles notifications concurrently with responses, so the last
+	// progress notification can lose the race with the result and is then
+	// dropped (progress must not be sent after completion). Expect at least the
+	// earlier ones, in order, with the client's token.
+	if len(progress) < 2 || len(progress) > 3 {
+		t.Fatalf("got %d progress notifications, want 2 or 3: %+v", len(progress), progress)
+	}
+	for i, p := range progress {
+		if p.ProgressToken != "client-token-42" || p.Progress != float64(i+1) || p.Message != fmt.Sprintf("%d/3 seconds", i+1) {
+			t.Errorf("progress[%d] = %+v", i, p)
+		}
 	}
 }

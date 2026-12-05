@@ -2,7 +2,10 @@ module Main
 
 import {
   @core/Json
+  @core/List
+  @core/Nat
   @core/String
+  @core/Time
   @mcp/Mcp
   @mcp/Stdio
 }
@@ -22,4 +25,26 @@ def WhoAmI = Mcp.ToolWithMeta(
   },
 )
 
-def Main : ! = Stdio.Serve(Mcp.Server("par-gateway-demo", "0.1.0", *(Echo, WhoAmI)))
+// A long wait that reports progress every second, so the client knows the call
+// is alive. Other requests keep being served while it runs.
+def Wait = Mcp.StreamingTool(
+  "wait", "Waits the given number of seconds (at most 55), reporting progress every second.",
+  Mcp.Schema(*(("seconds") Mcp.NumberProp("Seconds to wait, 0 to 55"))),
+  box [_, args] Json.Object(Json.Field("seconds", Json.Nat)).parse(args).case {
+    .err e => .done .err e,
+    .ok seconds => if {
+      seconds > 55 => .done .err "seconds must be at most 55",
+      else => Ticks(seconds),
+    },
+  },
+)
+
+dec Ticks : [Nat] Mcp.Run
+def Ticks = [total] Nat.Range(1, total + 1).begin.case {
+  .end! => .done .ok *(.text `Waited #{total} seconds.`),
+  .item(i) rest => Time.Sleep(Time.Second).case {
+    .elapsed! => .progress(`#{i}/#{total} seconds`) rest.loop,
+  },
+}
+
+def Main : ! = Stdio.Serve(Mcp.Server("par-gateway-demo", "0.1.0", *(Echo, WhoAmI, Wait)))

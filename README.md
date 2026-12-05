@@ -83,6 +83,19 @@ def Add = Mcp.TextTool(
 
 - **Parse arguments with `@core/Json` formats** (`Json.Field`, `Json.And`, `Json.OptionalField`, …). You don't need a separate validation layer.
 - **Return `.err message` for errors.** The client receives a tool result with `isError: true` instead of a protocol error, so the model can read the message and retry. A missing argument produces a precise message such as `.text: missing` with no extra code.
+- **Long-running calls?** Use `Mcp.StreamingTool`, whose handler returns a `Run`: any number of `.progress(message)` steps, then `.done result`. Clients that pass a `progressToken` receive each step as a `notifications/progress` message, which also tells them the call is still alive. Calls run concurrently, so one slow call never holds up the others.
+
+  ```par
+  dec Ticks : [Nat] Mcp.Run
+  def Ticks = [total] Nat.Range(1, total + 1).begin.case {
+    .end! => .done .ok *(.text "done"),
+    .item(i) rest => Time.Sleep(Time.Second).case {
+      .elapsed! => .progress(`#{i}/#{total} seconds`) rest.loop,
+    },
+  }
+  ```
+
+  `examples/gateway-demo` has a complete `wait` tool built this way.
 - **Need to know who is calling?** Use `Mcp.ToolWithMeta`, whose handler also receives the request's `_meta`, and read the caller with `Mcp.Caller(meta)`. That information is only trustworthy behind the [gateway](#choosing-a-transport). See `examples/gateway-demo`.
 
 ## Connecting a client
@@ -147,11 +160,11 @@ Par has no FFI and can't start processes, but it can speak HTTP and stdio. Both 
 |---|---|
 | Protocol versions | `2025-11-25`, `2025-06-18`, `2025-03-26` (`2026-07-28` clients still work through the gateway) |
 | Lifecycle | `initialize`, `notifications/initialized`, `ping` |
-| Tools | `tools/list`, `tools/call`, text content, `isError` results |
+| Tools | `tools/list`, `tools/call`, text content, `isError` results, progress notifications |
 | Resources, prompts, image content | Not yet |
-| Transports | stdio, stateless Streamable HTTP (JSON responses, no SSE or sessions) |
+| Transports | stdio, stateless Streamable HTTP (JSON responses, no SSE or sessions). The gateway adds SSE, which streams progress |
 | Authorization | Through `gateway/` (JWT via JWKS). Token introspection is not implemented yet |
-| Concurrency | stdio handles one request at a time |
+| Concurrency | stdio handles requests concurrently and writes output as soon as it's ready. `HttpTransport` is not yet verified under concurrent load. Cancellation (`notifications/cancelled`) is ignored |
 
 ## Gotchas
 
@@ -161,6 +174,7 @@ Things that surprised us while building this:
 - **Large integers lose precision.** Par's JSON numbers are floats, so return big values such as IDs, money, or `fib(100)` as strings.
 - **Nothing but protocol messages may go to stdout.** `Stdio.Serve` writes only responses there, so log to `Os.Stderr`. Avoid `Console.print` in a stdio server, because it writes to stdout and doesn't flush.
 - **`Http.Fetch` sends request bodies with `Transfer-Encoding: chunked`.** The server behind `Remote.Tool` must accept chunked bodies. Warp and Racket's `web-server` do; Python's `http.server` does not.
+- **Through the gateway, the last progress notification can be dropped.** The Go SDK processes notifications concurrently with responses, so a progress message sent just before the result can arrive after the call has completed. It is then discarded, since progress must not follow completion. Earlier messages arrive in order.
 - **Dependencies always track `main`.** `par add` fetches the latest commit with no pinning, so expect occasional breakage.
 
 ## API
@@ -168,10 +182,12 @@ Things that surprised us while building this:
 | Module | Name | Purpose |
 |---|---|---|
 | `Mcp` | `Server`, `ServerWithInstructions` | Define a server |
-| | `TextTool`, `Tool`, `ToolWithMeta` | Define tools (text result / content list / with `_meta`) |
+| | `TextTool`, `Tool`, `ToolWithMeta`, `StreamingTool` | Define tools (text result / content list / with `_meta` / with progress) |
+| | `Run` | A running call: `.progress(message)` steps, then `.done result` |
 | | `Schema`, `StringProp`, `NumberProp`, `Obj` | Build JSON Schemas and JSON objects |
 | | `Caller`, `CallerKey` | Read the caller the gateway put in `_meta` |
 | | `Handle`, `HandleText` | Transport-independent, pure dispatcher (one message in, optional response out) |
+| | `Messages`, `HandleLine` | Like `Handle`, but return every outgoing message (progress, then the response), produced incrementally |
 | `Stdio` | `Serve` | Serve over stdin and stdout |
 | `HttpTransport` | `Serve`, `ServeWithOrigins` | Serve over stateless Streamable HTTP |
 | `Remote` | `Tool`, `PostJson` | Tools implemented behind an HTTP endpoint |
