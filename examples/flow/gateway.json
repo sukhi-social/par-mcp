@@ -5,5 +5,5 @@
     {"name": "ruby", "command": ["ruby", "../runners/server.rb"], "toolPrefix": "ruby_"}
   ],
   "hostApi": true,
-  "root": "data"
+  "roots": {"default": "data/{sub}", "shared": "data/shared"}
 }

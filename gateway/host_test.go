@@ -14,25 +14,50 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sukhi-social/par-mcp/gateway"
+	"github.com/sukhi-social/par-mcp/gateway/mockas"
 )
 
-// setupFlow fronts examples/flow (Par, using the host API) and the Ruby
-// runner, with the host API on and a fresh root directory.
-func setupFlow(t *testing.T, more ...gateway.Backend) (*mcp.ClientSession, string) {
+// flowEnv is a gateway in front of examples/flow (Par, using the host API)
+// and the Ruby runner, with the host API on. Its "default" root is
+// root/{sub} and its "shared" root is root/shared.
+type flowEnv struct {
+	root     string
+	resource string
+	as       *mockas.Server
+}
+
+func setupFlowEnv(t *testing.T, more ...gateway.Backend) flowEnv {
 	t.Helper()
 	requireTools(t, "par", "ruby")
 	flow, _ := filepath.Abs("../examples/flow")
 	root := t.TempDir()
+	os.Mkdir(filepath.Join(root, "shared"), 0o755)
 	resource, as := setupWith(t, gateway.Config{
 		Backends: append([]gateway.Backend{
 			{Name: "flow", Command: []string{"par", "run", "--package", flow}},
 			{Name: "ruby", Command: []string{"ruby", "server.rb"}, Dir: runners(t), ToolPrefix: "ruby_"},
 		}, more...),
 		HostAPI: true,
-		Root:    root,
+		Roots: map[string]string{
+			"default": filepath.Join(root, "{sub}"),
+			"shared":  filepath.Join(root, "shared"),
+		},
 	})
-	tok, _ := as.Mint("alice", resource, []string{"mcp:tools"}, time.Hour)
-	return connect(t, resource, tok), root
+	return flowEnv{root, resource, as}
+}
+
+// as connects as the given subject.
+func (e flowEnv) connectAs(t *testing.T, sub string) *mcp.ClientSession {
+	t.Helper()
+	tok, _ := e.as.Mint(sub, e.resource, []string{"mcp:tools"}, time.Hour)
+	return connect(t, e.resource, tok)
+}
+
+// setupFlow connects to a flowEnv as alice. It returns alice's directory.
+func setupFlow(t *testing.T, more ...gateway.Backend) (*mcp.ClientSession, string) {
+	t.Helper()
+	e := setupFlowEnv(t, more...)
+	return e.connectAs(t, "alice"), filepath.Join(e.root, "alice")
 }
 
 func callText(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) (string, bool) {
@@ -146,5 +171,39 @@ func TestHostSlowCall(t *testing.T) {
 	}
 	if d := time.Since(start); d < 12*time.Second {
 		t.Errorf("returned after %s", d)
+	}
+}
+
+// Each caller's counters live in its own directory; the shared root is shared.
+func TestHostPerCallerRoots(t *testing.T) {
+	e := setupFlowEnv(t)
+	alice, bob := e.connectAs(t, "alice"), e.connectAs(t, "bob")
+	count := func(cs *mcp.ClientSession, args map[string]any) string {
+		t.Helper()
+		got, isErr := callText(t, cs, "count", args)
+		if isErr {
+			t.Fatalf("count %v: %s", args, got)
+		}
+		return got
+	}
+	mine := map[string]any{"name": "desk"}
+	shared := map[string]any{"name": "team", "shared": true}
+	if a1, a2, b1 := count(alice, mine), count(alice, mine), count(bob, mine); a1 != "1" || a2 != "2" || b1 != "1" {
+		t.Errorf("own counters: alice %s, %s; bob %s", a1, a2, b1)
+	}
+	if s1, s2 := count(alice, shared), count(bob, shared); s1 != "1" || s2 != "2" {
+		t.Errorf("shared counter: alice %s, bob %s", s1, s2)
+	}
+	for path, want := range map[string]string{"alice/desk.count": "2", "bob/desk.count": "1", "shared/team.count": "2"} {
+		if data, err := os.ReadFile(filepath.Join(e.root, path)); err != nil || string(data) != want {
+			t.Errorf("%s = %q, %v; want %q", path, data, err, want)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(e.root, "bob")); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("bob's directory: %v, %v", fi.Mode(), err)
+	}
+	// Climbing out of one's own directory into another's is refused.
+	if got, isErr := callText(t, bob, "count", map[string]any{"name": "../alice/desk"}); !isErr || !strings.Contains(got, "leaves the root") {
+		t.Errorf("bob reaching alice's desk = %q, isError %v", got, isErr)
 	}
 }

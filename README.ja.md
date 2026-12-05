@@ -119,7 +119,7 @@ racket examples/polyglot/clients/racket-client.rkt examples/echo
 `gateway/` は Go 公式 SDK で書いたゲートウェイです。Par の stdio サーバーを子プロセスとして起動し、
 OAuth 2.1 のリソースサーバー（メタデータ、401/403、JWT 検証。Go から使えば `Config.Verifier` で opaque トークンなど任意の検証に差し替え可）として HTTP で公開します。
 検証済みの呼び出し元は `_meta` で Par に渡るので、`Mcp.ToolWithMeta` と `Mcp.Caller` で読めます。
-落ちたバックエンドは起動し直します。host API を有効にすると、Par のツールから `Host` モジュールで別のバックエンドのツールを（同じ呼び出し元として）呼んだり、`root` の下のパスを安全に解決したり、全バックエンドで共有するロックを取ったりできます（`examples/flow`）。詳しくは `gateway/README.md` を参照してください。
+落ちたバックエンドは起動し直します。host API を有効にすると、Par のツールから `Host` モジュールで別のバックエンドのツールを（同じ呼び出し元として）呼んだり、名前付きの root の下のパスを安全に解決したり（`data/{sub}` のように呼び出し元ごとの root も作れるので、他のアカウントの場所に書いてしまうことを構造で防げます）、全バックエンドで共有するロックを取ったりできます（`examples/flow`）。詳しくは `gateway/README.md` を参照してください。
 
 ## テスト
 
