@@ -102,10 +102,16 @@ def FanWorker = [worker] worker.begin.case {
   },
 }
 
+// Each line is computed before `.out` is signalled. Otherwise the serve loop
+// would take `.out` at once and then block in `Emit` until a slow tool call
+// produced its result, holding up every other request meanwhile.
 dec Lines : [List<String>] Fan
 def Lines = [list] list.begin.case {
   .end! => .end!,
-  .item(line) rest => .out(line) rest.loop,
+  .item(line) rest => if {
+    line == "" => rest.loop,  // waits for the line; never true for MCP output
+    else => .out(line) rest.loop,
+  },
 }
 
 // Writes one line and flushes it. If stdout fails, continues with a fresh one.

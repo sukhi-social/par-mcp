@@ -17,8 +17,13 @@
 //	  "servers": [
 //	    {"name": "flows", "command": ["par", "run", "--package", "flows"]},
 //	    {"name": "hako", "command": ["hako-mcp"], "toolPrefix": "hako_"}
-//	  ]
+//	  ],
+//	  "hostApi": true,
+//	  "root": "data"
 //	}
+//
+// "hostApi" lets backends call each other's tools, resolve paths under
+// "root" and take locks through the gateway (see gateway.HostKey).
 package main
 
 import (
@@ -41,6 +46,9 @@ type fileConfig struct {
 	Name    string            `json:"name"`
 	Version string            `json:"version"`
 	Servers []gateway.Backend `json:"servers"`
+	// HostAPI and Root: see gateway.Config. Root is relative to the file.
+	HostAPI bool   `json:"hostApi"`
+	Root    string `json:"root"`
 }
 
 func main() {
@@ -50,6 +58,8 @@ func main() {
 	jwks := flag.String("jwks", "", "JWK Set URL (default: discovered from the issuer)")
 	scopes := flag.String("scopes", "", "space-separated scopes required on every request")
 	configPath := flag.String("config", "", "JSON file listing the backend servers")
+	hostAPI := flag.Bool("host-api", false, "let backends call other tools, resolve paths and take locks through the gateway")
+	root := flag.String("root", "", "directory under which the host API resolves paths")
 	flag.Parse()
 
 	var fc fileConfig
@@ -66,6 +76,9 @@ func main() {
 		// Servers run in the config file's directory unless they say otherwise,
 		// so relative paths in the file mean what they look like.
 		base := filepath.Dir(*configPath)
+		if fc.Root != "" && !filepath.IsAbs(fc.Root) {
+			fc.Root = filepath.Join(base, fc.Root)
+		}
 		for i := range fc.Servers {
 			if !filepath.IsAbs(fc.Servers[i].Dir) {
 				fc.Servers[i].Dir = filepath.Join(base, fc.Servers[i].Dir)
@@ -74,6 +87,10 @@ func main() {
 	}
 	if (len(fc.Servers) == 0 && flag.NArg() == 0) || *resource == "" || *issuer == "" {
 		log.Fatal("usage: par-mcp-gateway -resource URL -issuer URL [-jwks URL] [-scopes 'a b'] [-config FILE] [-- <command...>]")
+	}
+
+	if *root != "" {
+		fc.Root = *root
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -89,6 +106,8 @@ func main() {
 		Issuer:     *issuer,
 		JWKSURL:    *jwks,
 		Scopes:     strings.Fields(*scopes),
+		HostAPI:    fc.HostAPI || *hostAPI,
+		Root:       fc.Root,
 		Logger:     logger,
 	})
 	if err != nil {

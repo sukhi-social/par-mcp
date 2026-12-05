@@ -1,0 +1,142 @@
+// Calling back into par-mcp-gateway while handling a tool call.
+//
+// When the gateway runs with the host API on, every forwarded call carries a
+// short-lived endpoint in its `_meta`. Through it, a tool can call other
+// tools (including those of backends written in other languages), resolve
+// paths safely, and take locks shared by all backends. Each function takes the
+// `_meta` of the call being handled (see `Mcp.ToolWithMeta`). The endpoint
+// stops working when that call returns.
+//
+// ```par
+// def Shout = Mcp.ToolWithMeta(
+//   "shout", "Reverses the text with the Ruby runner.", Mcp.Schema(*(("text") Mcp.StringProp("Text"))),
+//   box [meta, args] Host.CallText(meta, "ruby_run", args)->Try.Map(box [text] *(.text text)),
+// )
+// ```
+//
+// Each call is an HTTP request that completes before the function returns, so
+// match on its result (`.case` or `let try`) before doing the next step: that
+// is what keeps "lock, read, write, unlock" in that order.
+export module Host
+
+import {
+  @basic/Http
+  @core/Bool
+  @core/Bytes
+  @core/Json
+  @core/List
+  @core/Nat
+  @core/Option
+  @core/String
+  @core/Try
+  @core/Url
+  JsonText
+  Mcp
+}
+
+export {
+  // The `_meta` key of the host endpoint: `{"url": ..., "token": ...}`.
+  dec Key : String
+
+  // Calls a tool through the gateway, as the same caller. `name` is the name
+  // clients see (with any `toolPrefix`). A tool result with `isError: true`
+  // becomes `.err` with its text.
+  dec Call : [Json, String, Json] Try<String, List<Mcp.Content>>
+
+  // Like `Call`, with the text content joined by newlines.
+  dec CallText : [Json, String, Json] Try<String, String>
+
+  // The absolute path of a relative path under the gateway's root directory.
+  // Fails if the path would leave the root (also through symlinks).
+  dec ResolvePath : [Json, String] Try<String, String>
+
+  // Takes the named lock, waiting up to 30 seconds, and returns a lease.
+  // Locks are shared by all backends. A lease still held when the current
+  // call returns is released then. Taking a lock you already hold waits for
+  // yourself, so don't.
+  dec Lock : [Json, String] Try<String, String>
+
+  // Releases a lease returned by `Lock`.
+  dec Unlock : [Json, String] Try<String, !>
+
+  // Parses a host endpoint's HTTP response: status and body.
+  dec ParseResponse : [Nat, String] Try<String, List<Mcp.Content>>
+}
+
+def Key = "io.github.par-mcp/host"
+
+dec Endpoint : [Json] Try<String, (String) String>
+def Endpoint = [meta] Json.Object(Json.Field(Key, Json.Object(
+  Json.Field("url", Json.String)->Json.And(Json.Field("token", Json.String))
+))).parse(meta).case {
+  .ok (token) url => .ok (url) token,
+  .err _ => .err "no host API in _meta: run behind par-mcp-gateway with the host API on",
+}
+
+def Call = [meta, name, args] catch e => .err e in do {
+  let try (url) token = Endpoint(meta)
+  let try address = Url.FromString(url)
+  let try (status, _) body = Http.Fetch(
+    ("POST")
+    (address)
+    (*(
+      ("Content-Type") "application/json",
+      ("Accept") "application/json, text/event-stream",
+      ("Authorization") `Bearer ${token}`,
+    ))
+    Bytes.Reader(JsonText.Encode(Mcp.Obj(*(
+      ("jsonrpc") .string "2.0",
+      ("id") .number 1.0,
+      ("method") .string "tools/call",
+      ("params") Mcp.Obj(*(("name") .string name, ("arguments") args)),
+    ))))
+  )
+  let try text = String.ReadAll(body)
+  let try content = ParseResponse(status, text)
+} in .ok content
+
+def CallText = [meta, name, args] Call(meta, name, args)->Try.Map(box [content] Text(content))
+
+def ResolvePath = [meta, path] CallText(meta, "host.resolve_path", Mcp.Obj(*(("path") .string path)))
+
+def Lock = [meta, name] CallText(meta, "host.lock", Mcp.Obj(*(("name") .string name)))
+
+def Unlock = [meta, lease] CallText(meta, "host.unlock", Mcp.Obj(*(("lease") .string lease)))->Try.Map(box [_] !)
+
+def ParseResponse = [status, text] if {
+  status >= 200 and status < 300 => Json.Decode(text).case {
+    .err e => .err `host API: bad response: ${e}`,
+    .ok json => Json.Object(
+      Json.OptionalField("result", Json.Object(
+        Json.Field("content", Json.List(Json.Object(Json.OptionalField("text", Json.String))))
+          ->Json.And(Json.OptionalField("isError", Json.Bool))
+      ))->Json.And(Json.OptionalField("error", Json.Object(Json.Field("message", Json.String))))
+    ).parse(json).case {
+      .err e => .err `host API: unexpected response: ${e}`,
+      .ok (failure) result => failure.case {
+        .some message => .err `host API: ${message}`,
+        .none! => result.case {
+          .none! => .err "host API: response has neither result nor error",
+          .some (isError) items => do {
+            let content = List.FilterMap(items, box [item] item.case {
+              .some t => .some .text t,
+              .none! => .none!,
+            })
+          } in isError.case {
+            .some flag => flag.case {
+              .true! => .err Text(content),
+              .false! => .ok content,
+            },
+            .none! => .ok content,
+          },
+        },
+      },
+    },
+  },
+  else => .err `host API: HTTP #{status}: ${text}`,
+}
+
+dec Text : [List<Mcp.Content>] String
+def Text = [content] String.Join(List.Map(content, box [c] c.case {
+  .text t => t,
+}), "\n")
