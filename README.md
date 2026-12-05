@@ -153,13 +153,14 @@ npx @modelcontextprotocol/inspector --cli par run --package examples/echo --meth
 |---|---|---|
 | A local client starts your server (Claude Code, Claude Desktop) | `Stdio.Serve(server)` | The simplest option, and right in most cases |
 | HTTP on your own machine | `HttpTransport.Serve(server, "127.0.0.1:8080")` | Stateless Streamable HTTP at `/mcp`. Rejects non-local `Origin`s and unknown `MCP-Protocol-Version`s |
-| **Anything reachable by other people** | [`gateway/`](gateway/README.md) + `Stdio.Serve` | Adds OAuth 2.1 and JWT verification |
+| **Anything reachable by other people** | [`gateway/`](gateway/README.md) + `Stdio.Serve` | Adds OAuth 2.1 and JWT verification. It can also front stdio servers written in other languages |
 
 **Don't expose `HttpTransport` to the internet directly.** Par's HTTP server has no TLS and no cryptography, so it can neither terminate HTTPS nor verify a JWT signature. `gateway/` fills that gap. It is a small Go program built on the official [Go SDK](https://github.com/modelcontextprotocol/go-sdk), and it:
 
 - runs your Par server as a child process over stdio;
 - acts as an OAuth 2.1 resource server: it serves RFC 9728 metadata, answers `401` or `403` with `WWW-Authenticate`, and checks the token's signature, issuer, audience (RFC 8707), expiry, and scopes against your authorization server's JWKS;
-- passes the verified caller to Par in `_meta`, and never forwards the token itself.
+- passes the verified caller to Par in `_meta`, and never forwards the token itself;
+- can front several stdio servers at once, such as runners written in Rust, Ruby, or Racket, and present them as one tool list (`-config gateway.json`; see `examples/runners`).
 
 ```bash
 cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
@@ -171,7 +172,11 @@ cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
 
 ## Working with other languages
 
-Par has no FFI and can't start processes, but it can speak HTTP and stdio. Both directions work, and `examples/polyglot` demonstrates each:
+Par has no FFI and can't start processes, but it can speak HTTP and stdio. There are three ways to combine it with other languages:
+
+- **Side by side behind the gateway.** Write the other component as its own stdio MCP server, in any language, and list it next to your Par server in the gateway's config. Clients see one combined tool list. `examples/runners` does this with Ruby and Racket. This is the simplest option when the other component is itself a tool.
+
+The other two are demonstrated in `examples/polyglot`:
 
 - **Par calls another language.** `Remote.Tool(name, description, schema, url)` sends the tool's arguments as JSON in a POST to `url` and returns the response body as the result. In the example, `factor` is implemented in Racket (`web-server`) and `fib` in Haskell (`warp`).
 - **Another language calls Par.** Start the Par server as a child process and speak JSON-RPC over its stdin and stdout. `examples/polyglot/clients/racket-client.rkt` does this from Racket.
@@ -226,7 +231,7 @@ Run `par doc` inside a package that depends on par-mcp to browse the full docume
 ```
 src/        the Par library (Mcp, Stdio, Worker, HttpTransport, Remote, JsonText)
 tests/      par test suite for the library
-examples/   echo, http, polyglot (Racket + Haskell), gateway-demo
+examples/   echo, http, polyglot (Racket + Haskell), gateway-demo, runners (Ruby + Racket behind the gateway)
 gateway/    OAuth gateway in Go, with end-to-end tests
 ```
 

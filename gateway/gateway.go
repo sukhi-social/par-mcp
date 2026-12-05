@@ -1,13 +1,15 @@
-// Package gateway fronts a stdio MCP server written in Par with an
-// OAuth-protected Streamable HTTP endpoint, using the official Go SDK.
+// Package gateway fronts stdio MCP servers (one written in Par, and any others
+// such as runners in Rust, Ruby or Racket) with a single OAuth-protected
+// Streamable HTTP endpoint, using the official Go SDK.
 //
-// The gateway starts the Par server as a child process, mirrors its tools, and
-// forwards every tools/call over stdio. It acts as an OAuth 2.1 resource server:
+// The gateway starts each backend as a child process, mirrors their tools as
+// one combined list, and forwards every tools/call over stdio to the backend
+// that owns the tool. It acts as an OAuth 2.1 resource server:
 // it serves RFC 9728 protected resource metadata, rejects requests without a
 // valid bearer token (401 + WWW-Authenticate), and verifies JWT access tokens
 // against the authorization server's JWKS, including the audience (RFC 8707).
 //
-// The caller's identity is passed to Par in the request's _meta under MetaKey.
+// The caller's identity is passed to backends in the request's _meta under MetaKey.
 // The token itself is never forwarded.
 //
 // Progress notifications from Par are relayed to the client that made the
@@ -35,10 +37,30 @@ import (
 // caller to Par: {"sub": "...", "scopes": ["..."]}.
 const MetaKey = "io.github.par-mcp/auth"
 
+// Backend is one stdio MCP server behind the gateway.
+type Backend struct {
+	// Name labels the backend in logs and errors, e.g. "flows" or "hako".
+	Name string `json:"name"`
+	// Command starts the server, e.g. {"par", "run", "--package", "flows"}.
+	Command []string `json:"command"`
+	// Dir is the working directory for Command. Empty means the gateway's.
+	Dir string `json:"dir,omitempty"`
+	// ToolPrefix is prepended to the backend's tool names as clients see them,
+	// e.g. "hako_" turns "run" into "hako_run". Calls are forwarded under the
+	// original name.
+	ToolPrefix string `json:"toolPrefix,omitempty"`
+}
+
 // Config configures a Gateway.
 type Config struct {
-	// ParCommand starts the Par MCP server, e.g. {"par", "run", "--package", "examples/echo"}.
+	// Backends are the stdio MCP servers to front. Tool names must be unique
+	// across backends (use ToolPrefix to make them so).
+	Backends []Backend
+	// ParCommand is shorthand for a single backend named "par".
 	ParCommand []string
+	// Name and Version identify the gateway to clients. Empty means the first
+	// backend's.
+	Name, Version string
 	// Resource is the canonical URL of the MCP endpoint, e.g. "https://mcp.example.com/mcp".
 	// Access tokens must carry it in their "aud" claim.
 	Resource string
@@ -57,18 +79,26 @@ type Config struct {
 
 // Gateway is a running gateway.
 type Gateway struct {
-	cfg     Config
-	name    string
-	par     *mcp.ClientSession
-	server  *mcp.Server
-	handler http.Handler
+	cfg      Config
+	name     string
+	sessions []*mcp.ClientSession
+	server   *mcp.Server
+	handler  http.Handler
 }
 
-// New starts the Par server, mirrors its tools and builds the HTTP handler.
-// Cancelling ctx stops background JWKS refreshes; call Close to stop Par.
+// New starts every backend, mirrors their tools and builds the HTTP handler.
+// Cancelling ctx stops background JWKS refreshes; call Close to stop the backends.
 func New(ctx context.Context, cfg Config) (*Gateway, error) {
-	if len(cfg.ParCommand) == 0 || cfg.Resource == "" || cfg.Issuer == "" {
-		return nil, errors.New("gateway: ParCommand, Resource and Issuer are required")
+	if len(cfg.ParCommand) > 0 {
+		cfg.Backends = append(cfg.Backends, Backend{Name: "par", Command: cfg.ParCommand})
+	}
+	if len(cfg.Backends) == 0 || cfg.Resource == "" || cfg.Issuer == "" {
+		return nil, errors.New("gateway: at least one backend, Resource and Issuer are required")
+	}
+	for i, b := range cfg.Backends {
+		if len(b.Command) == 0 {
+			return nil, fmt.Errorf("gateway: backend %d (%q) has no command", i, b.Name)
+		}
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
@@ -91,41 +121,100 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 		return nil, err
 	}
 
+	g := &Gateway{cfg: cfg}
+	if err := g.start(ctx); err != nil {
+		g.Close()
+		return nil, err
+	}
+	g.handler = g.buildHandler(verifier.Verify)
+	return g, nil
+}
+
+// start connects to every backend and registers their tools on one server.
+func (g *Gateway) start(ctx context.Context) error {
+	cfg := g.cfg
 	relay := newProgressRelay(cfg.Logger)
 	client := mcp.NewClient(&mcp.Implementation{Name: "par-mcp-gateway", Version: "0.1.0"}, &mcp.ClientOptions{
 		ProgressNotificationHandler: relay.deliver,
 	})
-	cmd := exec.Command(cfg.ParCommand[0], cfg.ParCommand[1:]...)
-	par, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("gateway: starting Par server: %w", err)
+
+	type mirrored struct {
+		tool    *mcp.Tool
+		handler mcp.ToolHandler
 	}
+	var tools []mirrored
+	owner := map[string]string{} // client-visible tool name -> backend name
+	var instructions []string
+	var first *mcp.InitializeResult
 
-	info := par.InitializeResult()
-	server := mcp.NewServer(&mcp.Implementation{
-		Name:    info.ServerInfo.Name,
-		Version: info.ServerInfo.Version,
-	}, &mcp.ServerOptions{Instructions: info.Instructions, Logger: cfg.Logger})
-
-	for tool, err := range par.Tools(ctx, nil) {
+	for _, b := range cfg.Backends {
+		cmd := exec.Command(b.Command[0], b.Command[1:]...)
+		cmd.Dir = b.Dir
+		cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
 		if err != nil {
-			par.Close()
-			return nil, fmt.Errorf("gateway: listing Par tools: %w", err)
+			return fmt.Errorf("gateway: starting backend %q: %w", b.Name, err)
 		}
-		server.AddTool(tool, relay.forward(par, tool.Name))
-		cfg.Logger.Info("mirrored tool", "name", tool.Name)
+		g.sessions = append(g.sessions, cs)
+
+		info := cs.InitializeResult()
+		if first == nil {
+			first = info
+		}
+		if info.Instructions != "" {
+			instructions = append(instructions, info.Instructions)
+		}
+		for tool, err := range cs.Tools(ctx, nil) {
+			if err != nil {
+				return fmt.Errorf("gateway: listing tools of backend %q: %w", b.Name, err)
+			}
+			original := tool.Name
+			visible := *tool
+			visible.Name = b.ToolPrefix + original
+			if other, dup := owner[visible.Name]; dup {
+				return fmt.Errorf("gateway: tool %q is provided by both %q and %q; set toolPrefix on one of them", visible.Name, other, b.Name)
+			}
+			owner[visible.Name] = b.Name
+			tools = append(tools, mirrored{&visible, relay.forward(cs, original)})
+			cfg.Logger.Info("mirrored tool", "name", visible.Name, "backend", b.Name)
+		}
 	}
 
-	g := &Gateway{cfg: cfg, name: info.ServerInfo.Name, par: par, server: server}
-	g.handler = g.buildHandler(verifier.Verify)
-	return g, nil
+	name, version := cfg.Name, cfg.Version
+	if name == "" {
+		name = first.ServerInfo.Name
+	}
+	if version == "" {
+		version = first.ServerInfo.Version
+	}
+	g.name = name
+	g.server = mcp.NewServer(&mcp.Implementation{Name: name, Version: version}, &mcp.ServerOptions{
+		Instructions: strings.Join(instructions, "\n\n"),
+		Logger:       cfg.Logger,
+	})
+	for _, t := range tools {
+		g.server.AddTool(t.tool, t.handler)
+	}
+	return nil
 }
 
 // Handler serves /mcp and the protected resource metadata.
 func (g *Gateway) Handler() http.Handler { return g.handler }
 
-// Close stops the Par server.
-func (g *Gateway) Close() error { return g.par.Close() }
+// Close stops every backend, in parallel: each gets its stdin closed and a
+// few seconds to exit before the SDK terminates it.
+func (g *Gateway) Close() error {
+	errs := make([]error, len(g.sessions))
+	var wg sync.WaitGroup
+	for i, cs := range g.sessions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = cs.Close()
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
 
 func (g *Gateway) buildHandler(verify auth.TokenVerifier) http.Handler {
 	resource, _ := url.Parse(g.cfg.Resource)
@@ -217,7 +306,7 @@ func (r *progressRelay) deliver(_ context.Context, req *mcp.ProgressNotification
 	}
 }
 
-// forward relays a tools/call to Par. It replaces any client-supplied identity
+// forward relays a tools/call to a backend. It replaces any client-supplied identity
 // in _meta with the one verified by the gateway, and swaps the client's
 // progress token for one the relay can map back.
 func (r *progressRelay) forward(par *mcp.ClientSession, name string) mcp.ToolHandler {

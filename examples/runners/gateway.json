@@ -1,0 +1,9 @@
+{
+  "name": "polyglot-gateway",
+  "version": "0.1.0",
+  "servers": [
+    {"name": "flows", "command": ["par", "run", "--package", "../gateway-demo"]},
+    {"name": "ruby", "command": ["ruby", "server.rb"], "toolPrefix": "ruby_"},
+    {"name": "racket", "command": ["racket", "server.rkt"], "toolPrefix": "racket_"}
+  ]
+}

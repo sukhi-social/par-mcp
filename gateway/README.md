@@ -1,6 +1,6 @@
 # par-mcp-gateway
 
-Par で書いた stdio の MCP サーバーの前段に立ち、**OAuth で保護された Streamable HTTP** として公開するゲートウェイです。公式の [Go SDK](https://github.com/modelcontextprotocol/go-sdk)（v1.9.0）を使っています。
+Par で書いた stdio の MCP サーバー（と、他の言語で書いた stdio の MCP サーバー）の前段に立ち、**OAuth で保護された Streamable HTTP** として公開するゲートウェイです。公式の [Go SDK](https://github.com/modelcontextprotocol/go-sdk)（v1.9.0）を使っています。
 
 ```
 MCP クライアント ──HTTP(S) + Bearer──▶ par-mcp-gateway ──stdio──▶ par run（Stdio.Serve）
@@ -19,6 +19,31 @@ MCP クライアント ──HTTP(S) + Bearer──▶ par-mcp-gateway ──std
 - JWKS の URL は、指定がなければ issuer の RFC 8414 / OIDC Discovery から自動取得する
 
 Par 側では `Mcp.ToolWithMeta` と `Mcp.Caller(meta)` で呼び出し元を読めます（`examples/gateway-demo` の `whoami`）。
+
+## 複数のサーバーを束ねる
+
+runner など、Par 以外の言語（Rust、Ruby、Racket、Rhombus など）で書いた stdio の MCP サーバーも、まとめて1つのエンドポイントとして公開できます。各サーバーのツールは1つの一覧に合わさり、呼び出しはそのツールを持つサーバーに転送されます。認証済みの呼び出し元（`_meta`）と progress の中継は、どのサーバーにも同じように効きます。
+
+```json
+{
+  "name": "loka",
+  "servers": [
+    {"name": "flows", "command": ["par", "run", "--package", "flows"]},
+    {"name": "hako", "command": ["hako-mcp"], "toolPrefix": "hako_"},
+    {"name": "mruby", "command": ["ruby", "mruby_runner.rb"], "toolPrefix": "mruby_"}
+  ]
+}
+```
+
+```bash
+./par-mcp-gateway -resource https://mcp.example.com/mcp -issuer https://auth.example.com -config gateway.json
+```
+
+- 各サーバーは、設定ファイルのあるディレクトリで起動します（`"dir"` で変更可）
+- ツール名が衝突すると起動時にエラーになり、両方のサーバー名を表示します。`toolPrefix` で区別してください（クライアントには `hako_run` と見え、サーバーには元の `run` で転送します）
+- `name` / `version` を省くと、最初のサーバーのものを名乗ります
+- サンドボックス（Landlock など）は各 runner 側の責任です。gateway は起動と転送だけを行います
+- 動く例は `examples/runners/`（Ruby と Racket の最小サーバー＋ `gateway.json`）にあります
 
 ## 使い方
 
@@ -53,11 +78,12 @@ npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8080/mcp --transport 
 go test ./...    # par が PATH にあること。モック認可サーバーと本物の Par プロセスで E2E を実行
 ```
 
-検証している項目: メタデータ／トークンなし・壊れたトークン・audience 違い・期限切れ・署名の偽造 → 401、スコープ不足 → 403、正常系での tools/list と tools/call、`_meta` による成りすましの防止、長い呼び出しの最中に他の呼び出しが待たされないこと、progress がクライアントのトークンで順番どおり届くこと、Par のバックグラウンドワーカーが動き続けること、ゲートウェイを閉じると Par が SIGTERM を待たずに終了すること。
+検証している項目: メタデータ／トークンなし・壊れたトークン・audience 違い・期限切れ・署名の偽造 → 401、スコープ不足 → 403、正常系での tools/list と tools/call、`_meta` による成りすましの防止、長い呼び出しの最中に他の呼び出しが待たされないこと、progress がクライアントのトークンで順番どおり届くこと、Par のバックグラウンドワーカーが動き続けること、ゲートウェイを閉じると Par が SIGTERM を待たずに終了すること、Par・Ruby・Racket の3つのサーバーを束ねたときの一覧と転送、ツール名の衝突が起動時エラーになること。
 
 ## 既知の制限
 
-- ツール一覧は起動時に1回だけ取得する（Par 側でツールを変えたらゲートウェイを再起動する）
+- ツール一覧は起動時に1回だけ取得する（バックエンドのツールを変えたらゲートウェイを再起動する）
+- バックエンドが落ちても再起動しない。そのバックエンドのツール呼び出しはエラーになる
 - 結果の直前に送られた最後の progress 通知が欠けることがある（Go SDK が通知と応答を並行に処理するため。完了後の progress は送れないので捨てる）
 - 転送するのは tools のみ（resources / prompts は Par 側が未対応）
 - トークンイントロスペクション（不透明なトークン）は未対応。必要なら `auth.TokenVerifier` を差し替える

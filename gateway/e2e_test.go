@@ -33,6 +33,14 @@ func setup(t *testing.T) (string, *mockas.Server) {
 	if _, err := exec.LookPath("par"); err != nil {
 		t.Skip("par is not installed")
 	}
+	demo, _ := filepath.Abs("../examples/gateway-demo")
+	return setupWith(t, gateway.Config{ParCommand: []string{"par", "run", "--package", demo}})
+}
+
+// setupWith starts the mock authorization server and a gateway with cfg's
+// backends, filling in Resource, Issuer (JWKS discovered from it) and Scopes.
+func setupWith(t *testing.T, cfg gateway.Config) (string, *mockas.Server) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -46,14 +54,10 @@ func setup(t *testing.T) (string, *mockas.Server) {
 	t.Cleanup(asTS.Close)
 
 	gwTS := httptest.NewUnstartedServer(nil)
-	resource := "http://" + gwTS.Listener.Addr().String() + "/mcp"
-	demo, _ := filepath.Abs("../examples/gateway-demo")
-	g, err := gateway.New(ctx, gateway.Config{
-		ParCommand: []string{"par", "run", "--package", demo},
-		Resource:   resource,
-		Issuer:     as.Issuer, // JWKS discovered from issuer metadata
-		Scopes:     []string{"mcp:tools"},
-	})
+	cfg.Resource = "http://" + gwTS.Listener.Addr().String() + "/mcp"
+	cfg.Issuer = as.Issuer
+	cfg.Scopes = []string{"mcp:tools"}
+	g, err := gateway.New(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +65,16 @@ func setup(t *testing.T) (string, *mockas.Server) {
 	gwTS.Config.Handler = g.Handler()
 	gwTS.Start()
 	t.Cleanup(gwTS.Close)
-	return resource, as
+	return cfg.Resource, as
+}
+
+// jwksURL serves as's JWK Set and returns its URL, for tests that don't
+// need the whole authorization server.
+func jwksURL(t *testing.T, as *mockas.Server) string {
+	t.Helper()
+	ts := httptest.NewServer(as.Handler())
+	t.Cleanup(ts.Close)
+	return ts.URL + "/jwks"
 }
 
 func post(t *testing.T, url, token string) *http.Response {
@@ -313,14 +326,12 @@ func TestShutdownIsPrompt(t *testing.T) {
 		t.Skip("par is not installed")
 	}
 	as, _ := mockas.New("http://127.0.0.1:1") // the JWKS URL is given, so the issuer isn't contacted
-	jwks := httptest.NewServer(as.Handler())
-	defer jwks.Close()
 	demo, _ := filepath.Abs("../examples/gateway-demo")
 	g, err := gateway.New(context.Background(), gateway.Config{
 		ParCommand: []string{"par", "run", "--package", demo},
 		Resource:   "http://127.0.0.1:1/mcp",
 		Issuer:     as.Issuer,
-		JWKSURL:    jwks.URL + "/jwks",
+		JWKSURL:    jwksURL(t, as),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -90,9 +90,11 @@ claude mcp add par-echo -- par run --package /path/to/par-mcp/examples/echo
 claude mcp add --transport http par-http http://127.0.0.1:8765/mcp
 ```
 
-## 他の言語とつなぐ（`examples/polyglot`）
+## 他の言語とつなぐ（`examples/polyglot`、`examples/runners`）
 
 Par には FFI もプロセス起動もありませんが、HTTP と stdio は使えます。
+
+- **gateway の後ろに並べる**: 他の言語の部分を独立した stdio の MCP サーバーとして書き、gateway の設定で Par のサーバーと並べる。クライアントには1つのツール一覧に見える。`examples/runners` が Ruby と Racket の例です。
 
 - **Par → 他言語**: `Remote.Tool` でツールの中身を HTTP サービスに任せる。
   `examples/polyglot` では `factor` を Racket（`racket/server.rkt`, web-server）、`fib` を Haskell（`haskell/Server.hs`, warp）で実装しています。
