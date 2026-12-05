@@ -23,7 +23,13 @@ def WhoAmI = Mcp.ToolWithMeta("whoami", "Reports the caller.", Mcp.Schema(*()),
     .none! => .err "anonymous",
   })
 
-def Server = Mcp.Server("test", "1.0.0", *(Echo, Fail, WhoAmI))
+def Steps = Mcp.StreamingTool("steps", "Reports two steps.", Mcp.Schema(*()),
+  box [_, _] .progress("one") .progress("two") .done .ok *(.text "finished"))
+
+def Server = Mcp.Server("test", "1.0.0", *(Echo, Fail, WhoAmI, Steps))
+
+dec Lines : [String] String
+def Lines = [text] String.Join(Mcp.HandleLine(Server, text), "\n")
 
 dec Ask : [String] String
 def Ask = [text] Mcp.HandleText(Server, text).case {
@@ -50,7 +56,7 @@ def TestTools : [Test] ! = [test] do {
   test
     .check("tools/list",
       Ask(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
-        == `{"id":3,"jsonrpc":"2.0","result":{"tools":[{"description":"Echoes text.","inputSchema":{"properties":{"text":{"description":"Text to echo","type":"string"}},"required":["text"],"type":"object"},"name":"echo"},{"description":"Always fails.","inputSchema":{"properties":{},"required":[],"type":"object"},"name":"fail"},{"description":"Reports the caller.","inputSchema":{"properties":{},"required":[],"type":"object"},"name":"whoami"}]}}`)
+        == `{"id":3,"jsonrpc":"2.0","result":{"tools":[{"description":"Echoes text.","inputSchema":{"properties":{"text":{"description":"Text to echo","type":"string"}},"required":["text"],"type":"object"},"name":"echo"},{"description":"Always fails.","inputSchema":{"properties":{},"required":[],"type":"object"},"name":"fail"},{"description":"Reports the caller.","inputSchema":{"properties":{},"required":[],"type":"object"},"name":"whoami"},{"description":"Reports two steps.","inputSchema":{"properties":{},"required":[],"type":"object"},"name":"steps"}]}}`)
     .check("_meta reaches ToolWithMeta",
       Ask(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"whoami","_meta":{"io.github.par-mcp/auth":{"sub":"alice","scopes":["a","b"]}}}}`)
         == `{"id":9,"jsonrpc":"2.0","result":{"content":[{"text":"alice a,b","type":"text"}],"isError":false}}`)
@@ -78,4 +84,22 @@ def TestErrors : [Test] ! = [test] do {
         == `{"error":{"code":-32601,"message":"Method not found: foo/bar"},"id":8,"jsonrpc":"2.0"}`)
     .check("parse error", Ask("not json")->String.StartsWith(.str `{"error":{"code":-32700,`))
     .check("non-object", Ask("[1]") == `{"error":{"code":-32600,"message":"Invalid Request: expected an object"},"id":null,"jsonrpc":"2.0"}`)
+} in !
+
+def TestProgress : [Test] ! = [test] do {
+  test
+    .check("progress notifications precede the response when a token is given",
+      Lines(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"steps","_meta":{"progressToken":"t1"}}}`)
+        == `{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"one","progress":1,"progressToken":"t1"}}
+{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"two","progress":2,"progressToken":"t1"}}
+{"id":11,"jsonrpc":"2.0","result":{"content":[{"text":"finished","type":"text"}],"isError":false}}`)
+    .check("no token, no progress notifications",
+      Lines(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"steps"}}`)
+        == `{"id":12,"jsonrpc":"2.0","result":{"content":[{"text":"finished","type":"text"}],"isError":false}}`)
+    .check("numeric progress tokens are kept",
+      Lines(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"steps","_meta":{"progressToken":5}}}`)
+        ->String.StartsWith(.str `{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"one","progress":1,"progressToken":5}}`))
+    .check("HandleText returns only the response", Ask(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"steps","_meta":{"progressToken":"t"}}}`)
+        == `{"id":14,"jsonrpc":"2.0","result":{"content":[{"text":"finished","type":"text"}],"isError":false}}`)
+    .check("blank lines produce nothing", Lines("   ") == "")
 } in !

@@ -1,38 +1,65 @@
 // Serves an MCP server over stdio: one JSON-RPC message per line on stdin,
-// one response per line on stdout. Nothing else is ever written to stdout.
+// one message per line on stdout. Nothing else is ever written to stdout.
+//
+// Requests are handled concurrently: each line becomes its own task, and
+// output is written in the order it becomes ready. A tool that waits for a
+// minute doesn't hold up anyone else's requests, and its progress
+// notifications are written while it runs.
 export module Stdio
 
 import {
   @basic/Os
+  @core/List
+  @core/Stream
   @core/String
   Mcp
 }
 
 export {
-  // Serves `server` until stdin ends.
+  // Serves `server` until stdin ends and every running request has finished.
   dec Serve : [Mcp.Server] !
+}
+
+// Concurrent output producers, in the "fan" shape that `poll` can serve:
+// `.spawn` adds a producer, `.out` is one line to write, `.end` finishes one.
+type Fan = recursive either {
+  .end!,
+  .spawn(self) self,
+  .out(String) self,
 }
 
 def Serve = [server] chan exit {
   let out = Os.Stdout
-  Os.Stdin->String.ParseReader->String.Lines.begin.next.case {
-    .end _ => {
+  poll(Requests(server, Os.Stdin->String.ParseReader->String.Lines)) {
+    fan => {
+      fan.case {
+        .end! => { submit() }
+        .spawn(task) rest => { submit(task, rest) }
+        .out(line) rest => {
+          let out = Emit(out, line)
+          submit(rest)
+        }
+      }
+    }
+    else => {
       out.close
       exit!
     }
-    .item(line) lines => {
-      if {
-        String.Trim(line) == "" => {}
-        else => {
-          Mcp.HandleText(server, line).case {
-            .none! => {}
-            .some response => { let out = Emit(out, response) }
-          }
-        }
-      }
-      lines.loop
-    }
   }
+}
+
+// Each input line spawns a task producing that request's output lines.
+// Reading the next line doesn't wait for earlier tasks.
+dec Requests : [Mcp.Server, Stream<Os.Error, String>] Fan
+def Requests = [server, lines] lines.begin.next.case {
+  .end _ => .end!,
+  .item(line) lines => .spawn(Lines(Mcp.HandleLine(server, line))) lines.loop,
+}
+
+dec Lines : [List<String>] Fan
+def Lines = [list] list.begin.case {
+  .end! => .end!,
+  .item(line) rest => .out(line) rest.loop,
 }
 
 // Writes one line and flushes it. If stdout fails, continues with a fresh one.

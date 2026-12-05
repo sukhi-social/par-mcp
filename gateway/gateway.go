@@ -9,6 +9,9 @@
 //
 // The caller's identity is passed to Par in the request's _meta under MetaKey.
 // The token itself is never forwarded.
+//
+// Progress notifications from Par are relayed to the client that made the
+// call, with the client's own progress token. Calls are forwarded concurrently.
 package gateway
 
 import (
@@ -21,6 +24,7 @@ import (
 	"net/url"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -87,7 +91,10 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 		return nil, err
 	}
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "par-mcp-gateway", Version: "0.1.0"}, nil)
+	relay := newProgressRelay(cfg.Logger)
+	client := mcp.NewClient(&mcp.Implementation{Name: "par-mcp-gateway", Version: "0.1.0"}, &mcp.ClientOptions{
+		ProgressNotificationHandler: relay.deliver,
+	})
 	cmd := exec.Command(cfg.ParCommand[0], cfg.ParCommand[1:]...)
 	par, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
 	if err != nil {
@@ -105,7 +112,7 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 			par.Close()
 			return nil, fmt.Errorf("gateway: listing Par tools: %w", err)
 		}
-		server.AddTool(tool, forward(par, tool.Name))
+		server.AddTool(tool, relay.forward(par, tool.Name))
 		cfg.Logger.Info("mirrored tool", "name", tool.Name)
 	}
 
@@ -156,21 +163,82 @@ func (g *Gateway) buildHandler(verify auth.TokenVerifier) http.Handler {
 	return mux
 }
 
-// forward relays a tools/call to Par, replacing any client-supplied identity
-// in _meta with the one verified by the gateway.
-func forward(par *mcp.ClientSession, name string) mcp.ToolHandler {
+// progressRelay maps the progress tokens the gateway sends to Par back to the
+// client session and token of the call that is being forwarded.
+type progressRelay struct {
+	logger *slog.Logger
+	mu     sync.Mutex
+	next   uint64
+	calls  map[string]progressTarget
+}
+
+type progressTarget struct {
+	// ctx is the forwarded request's context. In stateless mode a notification
+	// only reaches the client when sent within the request it belongs to.
+	ctx     context.Context
+	session *mcp.ServerSession
+	token   any
+}
+
+func newProgressRelay(logger *slog.Logger) *progressRelay {
+	return &progressRelay{logger: logger, calls: map[string]progressTarget{}}
+}
+
+// register returns a fresh token for Par and a function that forgets it.
+func (r *progressRelay) register(t progressTarget) (string, func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.next++
+	token := fmt.Sprintf("gw-%d", r.next)
+	r.calls[token] = t
+	return token, func() {
+		r.mu.Lock()
+		delete(r.calls, token)
+		r.mu.Unlock()
+	}
+}
+
+// deliver handles a progress notification from Par.
+func (r *progressRelay) deliver(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+	token, _ := req.Params.ProgressToken.(string)
+	r.mu.Lock()
+	t, ok := r.calls[token]
+	r.mu.Unlock()
+	if !ok {
+		return // the call already finished, or Par sent an unknown token
+	}
+	if err := t.session.NotifyProgress(t.ctx, &mcp.ProgressNotificationParams{
+		ProgressToken: t.token,
+		Progress:      req.Params.Progress,
+		Total:         req.Params.Total,
+		Message:       req.Params.Message,
+	}); err != nil {
+		r.logger.Warn("relaying progress", "err", err)
+	}
+}
+
+// forward relays a tools/call to Par. It replaces any client-supplied identity
+// in _meta with the one verified by the gateway, and swaps the client's
+// progress token for one the relay can map back.
+func (r *progressRelay) forward(par *mcp.ClientSession, name string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		meta := mcp.Meta{}
 		for k, v := range req.Params.Meta {
 			meta[k] = v
 		}
 		delete(meta, MetaKey) // never trust the client for this key
+		delete(meta, "progressToken")
 		if ti := req.Extra.TokenInfo; ti != nil {
 			scopes := ti.Scopes
 			if scopes == nil {
 				scopes = []string{}
 			}
 			meta[MetaKey] = map[string]any{"sub": ti.UserID, "scopes": scopes}
+		}
+		if token := req.Params.Meta["progressToken"]; token != nil {
+			parToken, done := r.register(progressTarget{ctx: ctx, session: req.Session, token: token})
+			defer done()
+			meta["progressToken"] = parToken
 		}
 
 		var args any

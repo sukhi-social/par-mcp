@@ -15,6 +15,7 @@ MCP クライアント ──HTTP(S) + Bearer──▶ par-mcp-gateway ──std
   - スコープが足りなければ `403` を返す
   - JWT は認可サーバーの JWKS で検証する。確かめる項目は署名・`iss`・`aud`（= `-resource`、RFC 8707）・`exp`
 - 呼び出し元は `_meta["io.github.par-mcp/auth"] = {"sub", "scopes"}` に入れて Par に渡す。クライアントが同じキーを送ってきても上書きする。**アクセストークン自体は Par に渡さない**
+- Par から届いた progress 通知を、呼び出し元のクライアントに、そのクライアント自身の progressToken で中継する（SSE）。呼び出しは並行に転送する
 - JWKS の URL は、指定がなければ issuer の RFC 8414 / OIDC Discovery から自動取得する
 
 Par 側では `Mcp.ToolWithMeta` と `Mcp.Caller(meta)` で呼び出し元を読めます（`examples/gateway-demo` の `whoami`）。
@@ -52,11 +53,11 @@ npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8080/mcp --transport 
 go test ./...    # par が PATH にあること。モック認可サーバーと本物の Par プロセスで E2E を実行
 ```
 
-検証している項目: メタデータ／トークンなし・壊れたトークン・audience 違い・期限切れ・署名の偽造 → 401、スコープ不足 → 403、正常系での tools/list と tools/call、`_meta` による成りすましの防止。
+検証している項目: メタデータ／トークンなし・壊れたトークン・audience 違い・期限切れ・署名の偽造 → 401、スコープ不足 → 403、正常系での tools/list と tools/call、`_meta` による成りすましの防止、長い呼び出しの最中に他の呼び出しが待たされないこと、progress がクライアントのトークンで順番どおり届くこと。
 
 ## 既知の制限
 
 - ツール一覧は起動時に1回だけ取得する（Par 側でツールを変えたらゲートウェイを再起動する）
-- Par の stdio は1件ずつ処理するので、同時に来た呼び出しは直列になる
+- 結果の直前に送られた最後の progress 通知が欠けることがある（Go SDK が通知と応答を並行に処理するため。完了後の progress は送れないので捨てる）
 - 転送するのは tools のみ（resources / prompts は Par 側が未対応）
 - トークンイントロスペクション（不透明なトークン）は未対応。必要なら `auth.TokenVerifier` を差し替える
