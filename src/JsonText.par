@@ -1,0 +1,39 @@
+// JSON text encoding that prints integral numbers without a fractional part.
+//
+// `@core/Json.Encode` prints every number as a float (`7` becomes `7.0`), which
+// breaks JSON-RPC ids for strictly typed clients. `JsonText.Encode` prints
+// integral numbers within the safe integer range as integers.
+export module JsonText
+
+import {
+  @core/Float
+  @core/Json
+  @core/List
+  @core/String
+}
+
+export {
+  // Encodes a `Json` value into compact JSON text.
+  dec Encode : [Json] String
+
+  // Formats a number like `Encode` does: `42.0` becomes `42`, `2.5` stays `2.5`.
+  dec Number : [Float] String
+}
+
+def Encode = [json] json.begin.case {
+  .null! => "null",
+  .bool b => if { b => "true", else => "false" },
+  .string s => Json.Encode(.string s),
+  .number n => Number(n),
+  .list items => `[${String.Join(List.Map(items, box [item] item.loop), ",")}]`,
+  .object o => `{${String.Join(List.Map(o.list, box [(k) v] `${Json.Encode(.string k)}:${v.loop}`), ",")}}`,
+}
+
+// 2^53: integers up to this magnitude are exact in a Float.
+dec MaxSafe : Float
+def MaxSafe = 9007199254740992.0
+
+def Number = [n] if {
+  Float.IsFinite(n) and Float.Floor(n) == n and Float.Abs(n) <= MaxSafe => `#{Float.ToInt(n)}`,
+  else => Json.Encode(.number n),
+}

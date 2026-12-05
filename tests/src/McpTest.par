@@ -1,0 +1,81 @@
+module McpTest
+
+import {
+  @core/Json
+  @core/List
+  @core/Option
+  @core/String
+  @core/Test
+  @core/Try
+  @mcp/Mcp
+}
+
+def Echo = Mcp.TextTool("echo", "Echoes text.",
+  Mcp.Schema(*(("text") Mcp.StringProp("Text to echo"))),
+  box [args] Json.Object(Json.Field("text", Json.String)).parse(args))
+
+def Fail = Mcp.TextTool("fail", "Always fails.", Mcp.Schema(*()),
+  box [_] .err "boom")
+
+def WhoAmI = Mcp.ToolWithMeta("whoami", "Reports the caller.", Mcp.Schema(*()),
+  box [meta, _] Mcp.Caller(meta).case {
+    .some (sub) scopes => .ok *(.text `${sub} ${String.Join(scopes, ",")}`),
+    .none! => .err "anonymous",
+  })
+
+def Server = Mcp.Server("test", "1.0.0", *(Echo, Fail, WhoAmI))
+
+dec Ask : [String] String
+def Ask = [text] Mcp.HandleText(Server, text).case {
+  .some r => r,
+  .none! => "<none>",
+}
+
+def TestLifecycle : [Test] ! = [test] do {
+  test
+    .check("initialize echoes a supported version",
+      Ask(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`)
+        == `{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"protocolVersion":"2025-06-18","serverInfo":{"name":"test","version":"1.0.0"}}}`)
+    .check("initialize falls back to the latest version",
+      Ask(`{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1999-01-01"}}`)
+        == `{"id":"a","jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"protocolVersion":"2025-11-25","serverInfo":{"name":"test","version":"1.0.0"}}}`)
+    .check("notifications get no response",
+      Ask(`{"jsonrpc":"2.0","method":"notifications/initialized"}`) == "<none>")
+    .check("client responses get no response",
+      Ask(`{"jsonrpc":"2.0","id":5,"result":{}}`) == "<none>")
+    .check("ping", Ask(`{"jsonrpc":"2.0","id":2,"method":"ping"}`) == `{"id":2,"jsonrpc":"2.0","result":{}}`)
+} in !
+
+def TestTools : [Test] ! = [test] do {
+  test
+    .check("tools/list",
+      Ask(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+        == `{"id":3,"jsonrpc":"2.0","result":{"tools":[{"description":"Echoes text.","inputSchema":{"properties":{"text":{"description":"Text to echo","type":"string"}},"required":["text"],"type":"object"},"name":"echo"},{"description":"Always fails.","inputSchema":{"properties":{},"required":[],"type":"object"},"name":"fail"},{"description":"Reports the caller.","inputSchema":{"properties":{},"required":[],"type":"object"},"name":"whoami"}]}}`)
+    .check("_meta reaches ToolWithMeta",
+      Ask(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"whoami","_meta":{"io.github.par-mcp/auth":{"sub":"alice","scopes":["a","b"]}}}}`)
+        == `{"id":9,"jsonrpc":"2.0","result":{"content":[{"text":"alice a,b","type":"text"}],"isError":false}}`)
+    .check("missing caller",
+      Ask(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"whoami"}}`)
+        == `{"id":10,"jsonrpc":"2.0","result":{"content":[{"text":"anonymous","type":"text"}],"isError":true}}`)
+    .check("tools/call success",
+      Ask(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}`)
+        == `{"id":4,"jsonrpc":"2.0","result":{"content":[{"text":"hi","type":"text"}],"isError":false}}`)
+    .check("tools/call bad arguments become isError",
+      Ask(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
+        == `{"id":5,"jsonrpc":"2.0","result":{"content":[{"text":".text: missing","type":"text"}],"isError":true}}`)
+    .check("tools/call failure becomes isError",
+      Ask(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fail"}}`)
+        == `{"id":6,"jsonrpc":"2.0","result":{"content":[{"text":"boom","type":"text"}],"isError":true}}`)
+    .check("unknown tool",
+      Ask(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nope"}}`)
+        == `{"error":{"code":-32602,"message":"Unknown tool: nope"},"id":7,"jsonrpc":"2.0"}`)
+} in !
+
+def TestErrors : [Test] ! = [test] do {
+  test
+    .check("unknown method",
+      Ask(`{"jsonrpc":"2.0","id":8,"method":"foo/bar"}`)
+        == `{"error":{"code":-32601,"message":"Method not found: foo/bar"},"id":8,"jsonrpc":"2.0"}`)
+    .check("parse error", Ask("not json")->String.StartsWith(.str `{"error":{"code":-32700,`))
+    .check("non-object", Ask("[1]") == `{"error":{"code":-32600,"message":"Invalid Request: expected an object"},"id":null,"jsonrpc":"2.0"}`)
+} in !

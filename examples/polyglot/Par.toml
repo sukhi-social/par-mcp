@@ -1,0 +1,5 @@
+[package]
+name = "polyglot"
+
+[dependencies]
+mcp = "../.."

@@ -1,0 +1,12 @@
+# Par
+compiled.pvm
+dependencies/
+
+# Go build outputs
+/gateway/par-mcp-gateway
+/gateway/bin/
+
+# Haskell build outputs
+*.hi
+*.o
+/examples/polyglot/haskell/fib-server

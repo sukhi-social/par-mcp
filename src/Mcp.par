@@ -1,0 +1,290 @@
+// Model Context Protocol (MCP) servers in Par.
+//
+// Define tools with `Mcp.Tool` or `Mcp.TextTool`, collect them in an
+// `Mcp.Server`, and serve it with `Stdio.Serve` or `HttpTransport.Serve`.
+//
+// ```par
+// def Echo = Mcp.TextTool(
+//   "echo", "Returns the given text unchanged.",
+//   Mcp.Schema(*(("text") Mcp.StringProp("Text to echo back"))),
+//   box [args] Json.Object(Json.Field("text", Json.String)).parse(args),
+// )
+//
+// def Main : ! = Stdio.Serve(Mcp.Server("echo-server", "0.1.0", *(Echo)))
+// ```
+//
+// `Mcp.Handle` is the transport-independent core: it maps one incoming JSON-RPC
+// message to its response, or to `.none!` for notifications and responses.
+export module Mcp
+
+import {
+  @core/Bool
+  @core/BoxMap
+  @core/Float
+  @core/Int
+  @core/Json
+  @core/List
+  @core/Option
+  @core/String
+  @core/Try
+  JsonText
+}
+
+export {
+  // One piece of a tool result.
+  type Content = either {
+    .text String,
+  }
+
+  // A tool the server exposes.
+  //
+  // - `.name` — unique tool name.
+  // - `.description` — what the tool does, for the model.
+  // - `.inputSchema` — JSON Schema of the `arguments` object.
+  // - `.call(meta, arguments)` — runs the tool. `meta` is the request's
+  //   `_meta` object (`{}` if absent). `.err message` is reported to the
+  //   client as a tool result with `isError: true`, not as a protocol error.
+  type Tool = box choice {
+    .name => String,
+    .description => String,
+    .inputSchema => Json,
+    .call(Json, Json) => Try<String, List<Content>>,
+  }
+
+  // A server description.
+  type Server = box choice {
+    .name => String,
+    .version => String,
+    .instructions => Option<String>,
+    .tools => List<Tool>,
+  }
+
+  // Builds a server without instructions.
+  dec Server : [String, String, List<Tool>] Server
+
+  // Builds a server with instructions for the model.
+  dec ServerWithInstructions : [String, String, String, List<Tool>] Server
+
+  // Builds a tool from its name, description, input schema and handler.
+  dec Tool : [String, String, Json, box [Json] Try<String, List<Content>>] Tool
+
+  // Builds a tool whose handler also receives the request's `_meta` object
+  // (first argument), e.g. to read the caller with `Caller`.
+  dec ToolWithMeta : [String, String, Json, box [Json, Json] Try<String, List<Content>>] Tool
+
+  // The `_meta` key under which a gateway (see `gateway/`) passes the
+  // authenticated caller: `{"sub": "...", "scopes": ["..."]}`.
+  dec CallerKey : String
+
+  // Reads the authenticated caller's subject and scopes from a `_meta` object.
+  // Only trust it when the server is reachable solely through such a gateway.
+  dec Caller : [Json] Option<(String) List<String>>
+
+  // Builds a tool whose handler returns a single text result.
+  dec TextTool : [String, String, Json, box [Json] Try<String, String>] Tool
+
+  // Builds a JSON object from `(key) value` pairs.
+  dec Obj : [List<(String) Json>] Json
+
+  // Builds an object JSON Schema from required `(name) schema` properties.
+  dec Schema : [List<(String) Json>] Json
+
+  // `{"type": "string", "description": ...}`
+  dec StringProp : [String] Json
+
+  // `{"type": "number", "description": ...}`
+  dec NumberProp : [String] Json
+
+  // Protocol versions this library speaks, newest first.
+  dec SupportedVersions : List<String>
+
+  // Whether a protocol version is in `SupportedVersions`.
+  dec IsSupportedVersion : [String] Bool
+
+  // Handles one incoming JSON-RPC message.
+  // Returns the response for requests, `.none!` for notifications and responses.
+  dec Handle : [Server, Json] Option<Json>
+
+  // Like `Handle`, but on JSON text. Invalid JSON yields a parse error response.
+  dec HandleText : [Server, String] Option<String>
+}
+
+def Server = [name, version, tools] box case {
+  .name => name,
+  .version => version,
+  .instructions => .none!,
+  .tools => tools,
+}
+
+def ServerWithInstructions = [name, version, instructions, tools] box case {
+  .name => name,
+  .version => version,
+  .instructions => .some instructions,
+  .tools => tools,
+}
+
+def Tool = [name, description, schema, handler] box case {
+  .name => name,
+  .description => description,
+  .inputSchema => schema,
+  .call(_, args) => handler(args),
+}
+
+def ToolWithMeta = [name, description, schema, handler] box case {
+  .name => name,
+  .description => description,
+  .inputSchema => schema,
+  .call(meta, args) => handler(meta, args),
+}
+
+def CallerKey = "io.github.par-mcp/auth"
+
+def Caller = [meta] Json.Object(Json.Field(CallerKey, Json.Object(
+  Json.Field("sub", Json.String)->Json.And(Json.Field("scopes", Json.List(Json.String)))
+))).parse(meta).case {
+  .ok (scopes) sub => .some (sub) scopes,
+  .err _ => .none!,
+}
+
+def TextTool = [name, description, schema, handler] Tool(name, description, schema, box [args]
+  handler(args)->Try.Map(box [text] *(.text text)))
+
+def Obj = [pairs] .object BoxMap.FromList(pairs)
+
+def Schema = [props] Obj(*(
+  ("type") .string "object",
+  ("properties") Obj(props),
+  ("required") .list List.Map(props, box [(name) _] .string name),
+))
+
+def StringProp = [description] Obj(*(("type") .string "string", ("description") .string description))
+
+def NumberProp = [description] Obj(*(("type") .string "number", ("description") .string description))
+
+def SupportedVersions = *("2025-11-25", "2025-06-18", "2025-03-26")
+
+def IsSupportedVersion = [version] List.Any(SupportedVersions, box [v] v == version)
+
+def HandleText = [server, text] Json.Decode(text).case {
+  .ok json => Handle(server, json)->Option.Map(box [response] JsonText.Encode(response)),
+  .err e => .some JsonText.Encode(Error(.null!, -32700, `Parse error: ${e}`)),
+}
+
+def Handle = [server, json] json.case {
+  .object o => o.get("method").case {
+    .some m => m.case {
+      .string method => o.get("id").case {
+        .none! => .none!,  // notification: nothing to answer
+        .some id => .some Dispatch(server, id, method, o.get("params")),
+      },
+      else _ => .some Error(IdOf(o.get("id")), -32600, "Invalid Request: method must be a string"),
+    },
+    // A response from the client (to a request we never send) or garbage.
+    .none! => if {
+      o.get("result") is .some _ => .none!,
+      o.get("error") is .some _ => .none!,
+      else => .some Error(IdOf(o.get("id")), -32600, "Invalid Request: missing method"),
+    },
+  },
+  else _ => .some Error(.null!, -32600, "Invalid Request: expected an object"),
+}
+
+dec IdOf : [Option<Json>] Json
+def IdOf = [id] id.case {
+  .some id => id,
+  .none! => .null!,
+}
+
+dec Dispatch : [Server, Json, String, Option<Json>] Json
+def Dispatch = [server, id, method, params] if {
+  method == "initialize" => Result(id, Initialize(server, params)),
+  method == "ping" => Result(id, Obj(*())),
+  method == "tools/list" => Result(id, ToolsList(server)),
+  method == "tools/call" => ToolsCall(server, id, params),
+  else => Error(id, -32601, `Method not found: ${method}`),
+}
+
+dec Initialize : [Server, Option<Json>] Json
+def Initialize = [server, params] do {
+  let requested = params.case {
+    .some p => Json.Object(Json.Field("protocolVersion", Json.String)).parse(p).case {
+      .ok v => .some v,
+      .err _ => .none!,
+    },
+    .none! => .none!,
+  }
+  let version = requested.case {
+    .some v => if {
+      IsSupportedVersion(v) => v,
+      else => Latest,
+    },
+    .none! => Latest,
+  }
+  let base = *(
+    ("protocolVersion") .string version,
+    ("capabilities") Obj(*(("tools") Obj(*(("listChanged") .bool .false!)))),
+    ("serverInfo") Obj(*(("name") .string server.name, ("version") .string server.version)),
+  )
+} in Obj(server.instructions.case {
+  .some text => .item(("instructions") .string text) base,
+  .none! => base,
+})
+
+dec Latest : String
+def Latest = "2025-11-25"
+
+dec ToolsList : [Server] Json
+def ToolsList = [server] Obj(*(("tools") .list List.Map(server.tools, box [tool] Obj(*(
+  ("name") .string tool.name,
+  ("description") .string tool.description,
+  ("inputSchema") tool.inputSchema,
+)))))
+
+dec ToolsCall : [Server, Json, Option<Json>] Json
+def ToolsCall = [server, id, params] params.case {
+  .none! => Error(id, -32602, "Invalid params: missing params"),
+  .some p => Json.Object(
+    Json.Field("name", Json.String)
+      ->Json.And(Json.OptionalField("arguments", Json.Any))
+      ->Json.And(Json.OptionalField("_meta", Json.Any))
+  ).parse(p).case {
+    .err e => Error(id, -32602, `Invalid params: ${e}`),
+    .ok (meta) found => let (args) name = found in List.Find(server.tools, box [tool] tool.name == name).case {
+      .none! => Error(id, -32602, `Unknown tool: ${name}`),
+      .some tool => Result(id, CallResult(tool.call(meta.case {
+        .some m => m,
+        .none! => Obj(*()),
+      }, args.case {
+        .some a => a,
+        .none! => Obj(*()),
+      }))),
+    },
+  },
+}
+
+dec CallResult : [Try<String, List<Content>>] Json
+def CallResult = [result] result.case {
+  .ok content => Obj(*(
+    ("content") .list List.Map(content, box [c] ContentJson(c)),
+    ("isError") .bool .false!,
+  )),
+  .err message => Obj(*(
+    ("content") .list *(ContentJson(.text message)),
+    ("isError") .bool .true!,
+  )),
+}
+
+dec ContentJson : [Content] Json
+def ContentJson = [c] c.case {
+  .text t => Obj(*(("type") .string "text", ("text") .string t)),
+}
+
+dec Result : [Json, Json] Json
+def Result = [id, result] Obj(*(("jsonrpc") .string "2.0", ("id") id, ("result") result))
+
+dec Error : [Json, Int, String] Json
+def Error = [id, code, message] Obj(*(
+  ("jsonrpc") .string "2.0",
+  ("id") id,
+  ("error") Obj(*(("code") .number Float.FromInt(code), ("message") .string message)),
+))

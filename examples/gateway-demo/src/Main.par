@@ -1,0 +1,25 @@
+module Main
+
+import {
+  @core/Json
+  @core/String
+  @mcp/Mcp
+  @mcp/Stdio
+}
+
+def Echo = Mcp.TextTool(
+  "echo", "Returns the given text unchanged.",
+  Mcp.Schema(*(("text") Mcp.StringProp("Text to echo back"))),
+  box [args] Json.Object(Json.Field("text", Json.String)).parse(args),
+)
+
+// The caller is put in _meta by the gateway after it verified the access token.
+def WhoAmI = Mcp.ToolWithMeta(
+  "whoami", "Tells who you are signed in as.", Mcp.Schema(*()),
+  box [meta, _] Mcp.Caller(meta).case {
+    .some (sub) scopes => .ok *(.text `You are ${sub} (scopes: ${String.Join(scopes, " ")}).`),
+    .none! => .err "No authenticated caller. Run this server behind par-mcp-gateway.",
+  },
+)
+
+def Main : ! = Stdio.Serve(Mcp.Server("par-gateway-demo", "0.1.0", *(Echo, WhoAmI)))

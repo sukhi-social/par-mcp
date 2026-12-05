@@ -1,0 +1,24 @@
+module Main
+
+import {
+  @core/Json
+  @mcp/Mcp
+  @mcp/Remote
+  @mcp/Stdio
+}
+
+// Implemented in Racket: racket/server.rkt
+def Factor = Remote.Tool(
+  "factor", "Prime factorization of a positive integer (computed in Racket).",
+  Mcp.Schema(*(("n") Mcp.NumberProp("Positive integer to factor"))),
+  "http://127.0.0.1:8771/factor",
+)
+
+// Implemented in Haskell: haskell/Server.hs
+def Fib = Remote.Tool(
+  "fib", "The n-th Fibonacci number as an exact decimal string (computed in Haskell).",
+  Mcp.Schema(*(("n") Mcp.NumberProp("Index, 0 to 100000"))),
+  "http://127.0.0.1:8772/fib",
+)
+
+def Main : ! = Stdio.Serve(Mcp.Server("par-polyglot", "0.1.0", *(Factor, Fib)))

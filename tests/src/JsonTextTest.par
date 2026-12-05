@@ -1,0 +1,23 @@
+module JsonTextTest
+
+import {
+  @core/Json
+  @core/String
+  @core/Test
+  @mcp/JsonText
+}
+
+dec RoundTrip : [String] String
+def RoundTrip = [text] Json.Decode(text).case {
+  .ok json => JsonText.Encode(json),
+  .err e => `ERR ${e}`,
+}
+
+def TestEncode : [Test] ! = [test] do {
+  test
+    .check("integers stay integers", RoundTrip("7") == "7")
+    .check("negative integers", RoundTrip("-42") == "-42")
+    .check("fractions keep their fraction", RoundTrip("2.5") == "2.5")
+    .check("nested values", RoundTrip(`{"id":1,"a":[1,2.5,"s\\"q",null,true,false]}`) == `{"a":[1,2.5,"s\\"q",null,true,false],"id":1}`)
+    .check("empty containers", RoundTrip(`{"a":[],"b":{}}`) == `{"a":[],"b":{}}`)
+} in !

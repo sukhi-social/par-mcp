@@ -1,0 +1,5 @@
+[package]
+name = "http-example"
+
+[dependencies]
+mcp = "../.."

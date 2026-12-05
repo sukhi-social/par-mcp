@@ -1,0 +1,115 @@
+// Serves an MCP server over the Streamable HTTP transport (stateless, JSON responses).
+//
+// - `POST /mcp` with one JSON-RPC message: `200` with the JSON response, or
+//   `202` with an empty body for notifications and responses.
+// - `GET /mcp` and `DELETE /mcp`: `405`, since this server opens no SSE stream
+//   and keeps no sessions.
+// - Requests carrying an `Origin` header that isn't allowed get `403`
+//   (DNS rebinding protection). Local origins are always allowed.
+// - An unsupported `MCP-Protocol-Version` header gets `400`.
+export module HttpTransport
+
+import {
+  @basic/Http
+  @basic/Os
+  @core/Bool
+  @core/Bytes
+  @core/List
+  @core/Nat
+  @core/Option
+  @core/String
+  @core/Url
+  Mcp
+}
+
+export {
+  // Serves `server` on `address` (such as `"127.0.0.1:8080"`) at path `/mcp`,
+  // allowing only local browser origins.
+  dec Serve : [Mcp.Server, String] !
+
+  // Like `Serve`, additionally allowing the listed origins
+  // (such as `"https://example.com"`).
+  dec ServeWithOrigins : [Mcp.Server, String, List<String>] !
+}
+
+type Headers = List<(String) Bytes>
+
+def Serve = [server, address] ServeWithOrigins(server, address, *())
+
+def ServeWithOrigins = [server, address, origins] chan exit {
+  Log(`MCP server listening on http://${address}/mcp`)
+  let requests = Http.Listen(address)
+  requests.begin.case {
+    .shutdown result => {
+      if result is .err error => { Log(`HTTP listener stopped: ${error}`) }
+      exit!
+    }
+    .incoming(request, respond) => {
+      let (method, url, headers) body = request
+      respond.http(Route(server, origins, method, url.path, headers, body))
+      requests.loop
+    }
+  }
+}
+
+dec Route : [Mcp.Server, List<String>, String, String, Headers, Bytes.Reader<Http.Error>] Http.Response
+def Route = [server, origins, method, path, headers, body] if {
+  not { path == "/mcp" } => Discard(body, Text(404, "Not Found")),
+  not OriginAllowed(origins, Header(headers, "origin")) => Discard(body, Text(403, "Forbidden: origin not allowed")),
+  not VersionAccepted(Header(headers, "mcp-protocol-version")) => Discard(body, Text(400, "Bad Request: unsupported MCP-Protocol-Version")),
+  method == "POST" => String.ReadAll(body).case {
+    .err e => Text(400, `Bad Request: ${e}`),
+    .ok text => Mcp.HandleText(server, text).case {
+      .none! => (202, *()) Bytes.EmptyReader,
+      .some response => (200, *(("Content-Type") "application/json")) Bytes.Reader(response),
+    },
+  },
+  else => Discard(body, MethodNotAllowed),
+}
+
+dec Discard : [Bytes.Reader<Http.Error>, Http.Response] Http.Response
+def Discard = [body, response] body.close.case {
+  .ok! => response,
+  .err _ => response,
+}
+
+dec MethodNotAllowed : Http.Response
+def MethodNotAllowed =
+  (405, *(("Allow") "POST", ("Content-Type") "text/plain; charset=utf-8")) Bytes.Reader("Method Not Allowed")
+
+dec Text : [Nat, String] Http.Response
+def Text = [status, text] (status, *(("Content-Type") "text/plain; charset=utf-8")) Bytes.Reader(text)
+
+// Looks up a header by its lowercase name.
+dec Header : [Headers, String] Option<String>
+def Header = [headers, name] List.Find(headers, box [(key) _] String.ToLower(key) == name)
+  ->Option.Map(box [(_) value] String.FromBytes(value))
+
+dec VersionAccepted : [Option<String>] Bool
+def VersionAccepted = [version] version.case {
+  .none! => .true!,
+  .some v => Mcp.IsSupportedVersion(v),
+}
+
+dec OriginAllowed : [List<String>, Option<String>] Bool
+def OriginAllowed = [origins, origin] origin.case {
+  .none! => .true!,  // not a browser request
+  .some o => IsLocalOrigin(o) or List.Any(origins, box [allowed] allowed == o),
+}
+
+dec IsLocalOrigin : [String] Bool
+def IsLocalOrigin = [origin] Url.FromString(origin).case {
+  .err _ => .false!,
+  .ok url => List.Any(*("localhost", "127.0.0.1", "[::1]", "::1"), box [local] {
+    url.host == local or url.host->String.StartsWith(.str `${local}:`)
+  }),
+}
+
+dec Log : [String] !
+def Log = [message] Os.Stderr.write(`${message}\n`).case {
+  .err _ => !,
+  .ok w => w.close.case {
+    .ok! => !,
+    .err _ => !,
+  },
+}

@@ -1,0 +1,62 @@
+# par-mcp-gateway
+
+Par で書いた stdio の MCP サーバーの前段に立ち、**OAuth で保護された Streamable HTTP** として公開するゲートウェイです。公式の [Go SDK](https://github.com/modelcontextprotocol/go-sdk)（v1.9.0）を使っています。
+
+```
+MCP クライアント ──HTTP(S) + Bearer──▶ par-mcp-gateway ──stdio──▶ par run（Stdio.Serve）
+```
+
+## ゲートウェイの役割
+
+- Par サーバーを子プロセスとして起動し、`tools/list` で取得したツールをそのまま公開する。`tools/call` は stdio で Par に転送する
+- OAuth 2.1 のリソースサーバーとして振る舞う
+  - `/.well-known/oauth-protected-resource/mcp` で保護リソースのメタデータを返す（RFC 9728）
+  - トークンがない・無効なら `401` を返し、`WWW-Authenticate` ヘッダーで `resource_metadata` と `scope` を示す
+  - スコープが足りなければ `403` を返す
+  - JWT は認可サーバーの JWKS で検証する。確かめる項目は署名・`iss`・`aud`（= `-resource`、RFC 8707）・`exp`
+- 呼び出し元は `_meta["io.github.par-mcp/auth"] = {"sub", "scopes"}` に入れて Par に渡す。クライアントが同じキーを送ってきても上書きする。**アクセストークン自体は Par に渡さない**
+- JWKS の URL は、指定がなければ issuer の RFC 8414 / OIDC Discovery から自動取得する
+
+Par 側では `Mcp.ToolWithMeta` と `Mcp.Caller(meta)` で呼び出し元を読めます（`examples/gateway-demo` の `whoami`）。
+
+## 使い方
+
+```bash
+go build -o par-mcp-gateway ./cmd/par-mcp-gateway
+./par-mcp-gateway -addr 127.0.0.1:8080 \
+  -resource https://mcp.example.com/mcp \
+  -issuer https://auth.example.com/realms/demo \
+  -scopes mcp:tools \
+  -- par run --package ../examples/gateway-demo
+```
+
+本番では TLS を終端するリバースプロキシを前に置き、`-resource` にはクライアントから見える https の URL を指定してください。
+
+## ローカルで試す（モック認可サーバー）
+
+`cmd/mockas` は**テスト専用**の認可サーバーです。client_credentials のみ対応で、クライアント認証はありません。
+
+```bash
+go run ./cmd/mockas -addr 127.0.0.1:9000 &
+go run ./cmd/par-mcp-gateway -resource http://127.0.0.1:8080/mcp -issuer http://127.0.0.1:9000 \
+  -scopes mcp:tools -- par run --package ../examples/gateway-demo &
+TOKEN=$(curl -s -X POST 127.0.0.1:9000/token -d grant_type=client_credentials -d client_id=alice \
+  -d resource=http://127.0.0.1:8080/mcp -d scope=mcp:tools | jq -r .access_token)
+npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8080/mcp --transport http \
+  --header "Authorization: Bearer $TOKEN" --method tools/call --tool-name whoami
+```
+
+## テスト
+
+```bash
+go test ./...    # par が PATH にあること。モック認可サーバーと本物の Par プロセスで E2E を実行
+```
+
+検証している項目: メタデータ／トークンなし・壊れたトークン・audience 違い・期限切れ・署名の偽造 → 401、スコープ不足 → 403、正常系での tools/list と tools/call、`_meta` による成りすましの防止。
+
+## 既知の制限
+
+- ツール一覧は起動時に1回だけ取得する（Par 側でツールを変えたらゲートウェイを再起動する）
+- Par の stdio は1件ずつ処理するので、同時に来た呼び出しは直列になる
+- 転送するのは tools のみ（resources / prompts は Par 側が未対応）
+- トークンイントロスペクション（不透明なトークン）は未対応。必要なら `auth.TokenVerifier` を差し替える

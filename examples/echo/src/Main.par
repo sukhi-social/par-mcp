@@ -1,0 +1,27 @@
+module Main
+
+import {
+  @core/Json
+  @core/Try
+  @mcp/JsonText
+  @mcp/Mcp
+  @mcp/Stdio
+}
+
+def Echo = Mcp.TextTool(
+  "echo", "Returns the given text unchanged.",
+  Mcp.Schema(*(("text") Mcp.StringProp("Text to echo back"))),
+  box [args] Json.Object(Json.Field("text", Json.String)).parse(args),
+)
+
+def Add = Mcp.TextTool(
+  "add", "Adds two numbers.",
+  Mcp.Schema(*(("a") Mcp.NumberProp("First number"), ("b") Mcp.NumberProp("Second number"))),
+  box [args] Json.Object(Json.Field("a", Json.Number)->Json.And(Json.Field("b", Json.Number)))
+    .parse(args)
+    ->Try.Map(box [(b) a] JsonText.Number(a + b)),
+)
+
+def Server = Mcp.Server("par-echo", "0.1.0", *(Echo, Add))
+
+def Main : ! = Stdio.Serve(Server)

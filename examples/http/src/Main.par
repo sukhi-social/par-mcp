@@ -1,0 +1,21 @@
+module Main
+
+import {
+  @core/Json
+  @core/Try
+  @mcp/HttpTransport
+  @mcp/JsonText
+  @mcp/Mcp
+}
+
+def Add = Mcp.TextTool(
+  "add", "Adds two numbers.",
+  Mcp.Schema(*(("a") Mcp.NumberProp("First number"), ("b") Mcp.NumberProp("Second number"))),
+  box [args] Json.Object(Json.Field("a", Json.Number)->Json.And(Json.Field("b", Json.Number)))
+    .parse(args)
+    ->Try.Map(box [(b) a] JsonText.Number(a + b)),
+)
+
+def Server = Mcp.Server("par-http-example", "0.1.0", *(Add))
+
+def Main : ! = HttpTransport.Serve(Server, "127.0.0.1:8765")

@@ -1,0 +1,51 @@
+// Tools implemented in another language, behind an HTTP endpoint.
+//
+// Par has no FFI and cannot start processes, but it can make HTTP requests.
+// `Remote.Tool` forwards the tool's arguments as a JSON `POST` body to a URL
+// and returns the response body as the tool's text result. Any language with
+// an HTTP server (Haskell/warp, Racket/web-server, ...) can implement tools this way.
+//
+// Note: Par sends request bodies with `Transfer-Encoding: chunked`, so the
+// endpoint's server must accept chunked bodies.
+export module Remote
+
+import {
+  @basic/Http
+  @core/Bytes
+  @core/Json
+  @core/Nat
+  @core/String
+  @core/Try
+  @core/Url
+  JsonText
+  Mcp
+}
+
+export {
+  // POSTs `json` to `url` and returns the status and response body.
+  dec PostJson : [String, Json] Try<String, (Nat) String>
+
+  // A tool whose handler is `PostJson(url, arguments)`. A non-2xx status
+  // becomes a tool error (`isError: true`) carrying the response body.
+  dec Tool : [String, String, Json, String] Mcp.Tool
+}
+
+def PostJson = [address, json] catch e => .err e in do {
+  let try url = Url.FromString(address)
+  let try (status, _) body = Http.Fetch(
+    ("POST")
+    (url)
+    (*(("Content-Type") "application/json", ("Accept") "application/json"))
+    Bytes.Reader(JsonText.Encode(json))
+  )
+  let try text = String.ReadAll(body)
+} in .ok (status) text
+
+def Tool = [name, description, schema, address] Mcp.TextTool(name, description, schema, box [args]
+  PostJson(address, args).case {
+    .err e => .err `request to ${address} failed: ${e}`,
+    .ok (status) text => if {
+      status >= 200 and status < 300 => .ok text,
+      else => .err `HTTP #{status}: ${text}`,
+    },
+  })

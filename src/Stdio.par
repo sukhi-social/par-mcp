@@ -1,0 +1,46 @@
+// Serves an MCP server over stdio: one JSON-RPC message per line on stdin,
+// one response per line on stdout. Nothing else is ever written to stdout.
+export module Stdio
+
+import {
+  @basic/Os
+  @core/String
+  Mcp
+}
+
+export {
+  // Serves `server` until stdin ends.
+  dec Serve : [Mcp.Server] !
+}
+
+def Serve = [server] chan exit {
+  let out = Os.Stdout
+  Os.Stdin->String.ParseReader->String.Lines.begin.next.case {
+    .end _ => {
+      out.close
+      exit!
+    }
+    .item(line) lines => {
+      if {
+        String.Trim(line) == "" => {}
+        else => {
+          Mcp.HandleText(server, line).case {
+            .none! => {}
+            .some response => { let out = Emit(out, response) }
+          }
+        }
+      }
+      lines.loop
+    }
+  }
+}
+
+// Writes one line and flushes it. If stdout fails, continues with a fresh one.
+dec Emit : [Os.Writer, String] Os.Writer
+def Emit = [w, line] w.write(`${line}\n`).case {
+  .err _ => Os.Stdout,
+  .ok w => w.flush.case {
+    .err _ => Os.Stdout,
+    .ok w => w,
+  },
+}
