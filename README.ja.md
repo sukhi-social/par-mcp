@@ -45,6 +45,8 @@ def Main : ! = Stdio.Serve(Mcp.Server("echo-server", "0.1.0", *(Echo)))
 
 時間のかかるツールは `Mcp.StreamingTool` で作ります。ハンドラーが返す `Run` は、`.progress(message)` を何回か出してから `.done result` で終わります。クライアントが `progressToken` を付けていれば、各 `.progress` が `notifications/progress` として送られます。呼び出しは並行に処理されるので、遅い呼び出しが他を止めることはありません（`examples/gateway-demo` の `wait` を参照）。
 
+時計・long-poll・イベントの受信など、裏で動き続ける処理は `Worker`（`Worker.Loop` / `Worker.Every`）として `Stdio.ServeWith` に渡します。ツールとは `@core/Cell` で状態を共有します。stdin が閉じると、実行中のリクエストを最後まで処理し、各ワーカーを次のチェックポイントで止めてから終了します（`examples/gateway-demo` の `ticks` を参照）。
+
 ツールのハンドラーは `box [Json] Try<String, String>` です。引数は `@core/Json` の `Json.Format`
 （`Json.Field`, `Json.And` など）でパースします。`.err message` を返すと、プロトコルエラーではなく
 `isError: true` のツール結果としてクライアントに返ります（モデルが読んで自分で直せるようにするためです）。
@@ -88,9 +90,11 @@ claude mcp add par-echo -- par run --package /path/to/par-mcp/examples/echo
 claude mcp add --transport http par-http http://127.0.0.1:8765/mcp
 ```
 
-## 他の言語とつなぐ（`examples/polyglot`）
+## 他の言語とつなぐ（`examples/polyglot`、`examples/runners`）
 
 Par には FFI もプロセス起動もありませんが、HTTP と stdio は使えます。
+
+- **gateway の後ろに並べる**: 他の言語の部分を独立した stdio の MCP サーバーとして書き、gateway の設定で Par のサーバーと並べる。クライアントには1つのツール一覧に見える。`examples/runners` が Ruby と Racket の例です。
 
 - **Par → 他言語**: `Remote.Tool` でツールの中身を HTTP サービスに任せる。
   `examples/polyglot` では `factor` を Racket（`racket/server.rkt`, web-server）、`fib` を Haskell（`haskell/Server.hs`, warp）で実装しています。

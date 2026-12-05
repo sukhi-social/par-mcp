@@ -27,6 +27,7 @@ def Main : ! = Stdio.Serve(Mcp.Server("echo-server", "0.1.0", *(Echo)))
 | Write your own tools | [Writing tools](#writing-tools) |
 | Use it from Claude Code or Claude Desktop | [Connecting a client](#connecting-a-client) |
 | Serve it over the network, with OAuth | [Choosing a transport](#choosing-a-transport) |
+| Run something in the background (a clock, a long-poll, a listener) | [Background work](#background-work) |
 | Reuse code written in Haskell, Racket, or another language | [Other languages](#working-with-other-languages) |
 | Know what's supported before you commit | [What's supported](#whats-supported) |
 | Fix something that behaves strangely | [Gotchas](#gotchas) |
@@ -98,6 +99,27 @@ def Add = Mcp.TextTool(
   `examples/gateway-demo` has a complete `wait` tool built this way.
 - **Need to know who is calling?** Use `Mcp.ToolWithMeta`, whose handler also receives the request's `_meta`, and read the caller with `Mcp.Caller(meta)`. That information is only trustworthy behind the [gateway](#choosing-a-transport). See `examples/gateway-demo`.
 
+## Background work
+
+Some servers need work that runs on its own: a clock that fires on a schedule, a long-poll against another service, a listener for incoming events. Pass `Worker`s to `Stdio.ServeWith`, and share results with tools through a `@core/Cell`:
+
+```par
+dec Clock : [Cell<Nat>] Worker
+def Clock = [ticks] Worker.Every(Time.Second, 0, box [n] do {
+  let _ = Cell.Set(ticks, n + 1)
+} in .continue {n + 1})
+
+def Main : ! = do {
+  let ticks = Cell.Cell(0)
+} in Stdio.ServeWith(Mcp.Server("demo", "0.1.0", *(Ticks(ticks))), *(Clock(ticks)))
+```
+
+- `Worker.Loop(state, step)` runs `step` repeatedly. `Worker.Every(interval, state, step)` sleeps before each step. A step returns `.continue newState` or `.finish!`.
+- **Shutdown is cooperative.** When stdin closes, the server finishes the requests in flight, stops each worker at the checkpoint after its current step, and exits. Keep steps short, or shutdown waits for the longest one; a long-poll should use a timeout you'd accept at shutdown.
+- **Share state with tools, not notifications.** Behind the gateway, HTTP is stateless, so a message sent outside a request can't reach the client. Have the worker update a cell, and let tools read it or wait on it.
+
+`examples/gateway-demo` runs a clock worker and exposes it through a `ticks` tool.
+
 ## Connecting a client
 
 Claude Code:
@@ -131,13 +153,14 @@ npx @modelcontextprotocol/inspector --cli par run --package examples/echo --meth
 |---|---|---|
 | A local client starts your server (Claude Code, Claude Desktop) | `Stdio.Serve(server)` | The simplest option, and right in most cases |
 | HTTP on your own machine | `HttpTransport.Serve(server, "127.0.0.1:8080")` | Stateless Streamable HTTP at `/mcp`. Rejects non-local `Origin`s and unknown `MCP-Protocol-Version`s |
-| **Anything reachable by other people** | [`gateway/`](gateway/README.md) + `Stdio.Serve` | Adds OAuth 2.1 and JWT verification |
+| **Anything reachable by other people** | [`gateway/`](gateway/README.md) + `Stdio.Serve` | Adds OAuth 2.1 and JWT verification. It can also front stdio servers written in other languages |
 
 **Don't expose `HttpTransport` to the internet directly.** Par's HTTP server has no TLS and no cryptography, so it can neither terminate HTTPS nor verify a JWT signature. `gateway/` fills that gap. It is a small Go program built on the official [Go SDK](https://github.com/modelcontextprotocol/go-sdk), and it:
 
 - runs your Par server as a child process over stdio;
 - acts as an OAuth 2.1 resource server: it serves RFC 9728 metadata, answers `401` or `403` with `WWW-Authenticate`, and checks the token's signature, issuer, audience (RFC 8707), expiry, and scopes against your authorization server's JWKS;
-- passes the verified caller to Par in `_meta`, and never forwards the token itself.
+- passes the verified caller to Par in `_meta`, and never forwards the token itself;
+- can front several stdio servers at once, such as runners written in Rust, Ruby, or Racket, and present them as one tool list (`-config gateway.json`; see `examples/runners`).
 
 ```bash
 cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
@@ -149,7 +172,11 @@ cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
 
 ## Working with other languages
 
-Par has no FFI and can't start processes, but it can speak HTTP and stdio. Both directions work, and `examples/polyglot` demonstrates each:
+Par has no FFI and can't start processes, but it can speak HTTP and stdio. There are three ways to combine it with other languages:
+
+- **Side by side behind the gateway.** Write the other component as its own stdio MCP server, in any language, and list it next to your Par server in the gateway's config. Clients see one combined tool list. `examples/runners` does this with Ruby and Racket. This is the simplest option when the other component is itself a tool.
+
+The other two are demonstrated in `examples/polyglot`:
 
 - **Par calls another language.** `Remote.Tool(name, description, schema, url)` sends the tool's arguments as JSON in a POST to `url` and returns the response body as the result. In the example, `factor` is implemented in Racket (`web-server`) and `fib` in Haskell (`warp`).
 - **Another language calls Par.** Start the Par server as a child process and speak JSON-RPC over its stdin and stdout. `examples/polyglot/clients/racket-client.rkt` does this from Racket.
@@ -164,6 +191,7 @@ Par has no FFI and can't start processes, but it can speak HTTP and stdio. Both 
 | Resources, prompts, image content | Not yet |
 | Transports | stdio, stateless Streamable HTTP (JSON responses, no SSE or sessions). The gateway adds SSE, which streams progress |
 | Authorization | Through `gateway/` (JWT via JWKS). Token introspection is not implemented yet |
+| Background work | `Worker`s run alongside stdio requests and stop cooperatively at shutdown |
 | Concurrency | stdio handles requests concurrently and writes output as soon as it's ready. `HttpTransport` is not yet verified under concurrent load. Cancellation (`notifications/cancelled`) is ignored |
 
 ## Gotchas
@@ -174,6 +202,8 @@ Things that surprised us while building this:
 - **Large integers lose precision.** Par's JSON numbers are floats, so return big values such as IDs, money, or `fib(100)` as strings.
 - **Nothing but protocol messages may go to stdout.** `Stdio.Serve` writes only responses there, so log to `Os.Stderr`. Avoid `Console.print` in a stdio server, because it writes to stdout and doesn't flush.
 - **`Http.Fetch` sends request bodies with `Transfer-Encoding: chunked`.** The server behind `Remote.Tool` must accept chunked bodies. Warp and Racket's `web-server` do; Python's `http.server` does not.
+- **Par evaluates concurrently, so `let` doesn't wait.** In `let state = step(state)` followed by another action, that action can run before `step` finishes. To sequence, match on the result: `step(state).case { ... }` runs its branches only once the result exists.
+- **An effect with only constant arguments can run just once.** In a function body, `Time.Sleep(Time.Second)` may be evaluated once and shared by every call, so only the first call sleeps. Make the effect depend on an argument, or put it in a loop body. `Worker.Every` does the latter.
 - **Through the gateway, the last progress notification can be dropped.** The Go SDK processes notifications concurrently with responses, so a progress message sent just before the result can arrive after the call has completed. It is then discarded, since progress must not follow completion. Earlier messages arrive in order.
 - **Dependencies always track `main`.** `par add` fetches the latest commit with no pinning, so expect occasional breakage.
 
@@ -188,7 +218,8 @@ Things that surprised us while building this:
 | | `Caller`, `CallerKey` | Read the caller the gateway put in `_meta` |
 | | `Handle`, `HandleText` | Transport-independent, pure dispatcher (one message in, optional response out) |
 | | `Messages`, `HandleLine` | Like `Handle`, but return every outgoing message (progress, then the response), produced incrementally |
-| `Stdio` | `Serve` | Serve over stdin and stdout |
+| `Stdio` | `Serve`, `ServeWith` | Serve over stdin and stdout, optionally with background workers |
+| `Worker` | `Loop`, `Every`, `Step` | Background work that stops cooperatively |
 | `HttpTransport` | `Serve`, `ServeWithOrigins` | Serve over stateless Streamable HTTP |
 | `Remote` | `Tool`, `PostJson` | Tools implemented behind an HTTP endpoint |
 | `JsonText` | `Encode`, `Number` | JSON encoding that keeps integers as integers |
@@ -198,9 +229,9 @@ Run `par doc` inside a package that depends on par-mcp to browse the full docume
 ## Repository layout
 
 ```
-src/        the Par library (Mcp, Stdio, HttpTransport, Remote, JsonText)
+src/        the Par library (Mcp, Stdio, Worker, HttpTransport, Remote, JsonText)
 tests/      par test suite for the library
-examples/   echo, http, polyglot (Racket + Haskell), gateway-demo
+examples/   echo, http, polyglot (Racket + Haskell), gateway-demo, runners (Ruby + Racket behind the gateway)
 gateway/    OAuth gateway in Go, with end-to-end tests
 ```
 

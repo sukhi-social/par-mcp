@@ -1,0 +1,49 @@
+module WorkerTest
+
+import {
+  @core/Nat
+  @core/Test
+  @core/Time
+  @mcp/Worker
+}
+
+// Resumes a worker at every checkpoint until it ends; counts the checkpoints.
+dec Drain : [Worker] Nat
+def Drain = [worker] do {
+  let count = 0
+} in worker.begin.case {
+  .end! => count,
+  .checkpoint w => do { count += 1 } in w.resume.loop,
+}
+
+// Resumes `n` times, then stops the worker. Returns how many checkpoints it saw.
+dec StopAfter : [Worker, Nat] Nat
+def StopAfter = [worker, n] do {
+  let count = 0
+} in worker.begin.case {
+  .end! => count,
+  .checkpoint w => do { count += 1 } in if {
+    count >= n => do { w.stop } in count,
+    else => w.resume.loop,
+  },
+}
+
+dec CountTo : [Nat] Worker
+def CountTo = [limit] Worker.Loop(0, box [n] if {
+  n >= limit => .finish!,
+  else => .continue {n + 1},
+})
+
+dec Forever : Worker
+def Forever = Worker.Loop(0, box [n] .continue {n + 1})
+
+def TestWorkers : [Test] ! = [test] do {
+  test
+    .check("Loop checkpoints after every step until it finishes", Drain(CountTo(3)) == 3)
+    .check("Loop that finishes immediately has no checkpoints", Drain(CountTo(0)) == 0)
+    .check("an endless worker stops when asked", StopAfter(Forever, 5) == 5)
+    .check("Every runs its steps", Drain(Worker.Every(Time.Millisecond, 0, box [n] if {
+      n >= 2 => .finish!,
+      else => .continue {n + 1},
+    })) == 2)
+} in !

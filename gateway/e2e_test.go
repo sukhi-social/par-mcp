@@ -33,6 +33,14 @@ func setup(t *testing.T) (string, *mockas.Server) {
 	if _, err := exec.LookPath("par"); err != nil {
 		t.Skip("par is not installed")
 	}
+	demo, _ := filepath.Abs("../examples/gateway-demo")
+	return setupWith(t, gateway.Config{ParCommand: []string{"par", "run", "--package", demo}})
+}
+
+// setupWith starts the mock authorization server and a gateway with cfg's
+// backends, filling in Resource, Issuer (JWKS discovered from it) and Scopes.
+func setupWith(t *testing.T, cfg gateway.Config) (string, *mockas.Server) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -46,14 +54,10 @@ func setup(t *testing.T) (string, *mockas.Server) {
 	t.Cleanup(asTS.Close)
 
 	gwTS := httptest.NewUnstartedServer(nil)
-	resource := "http://" + gwTS.Listener.Addr().String() + "/mcp"
-	demo, _ := filepath.Abs("../examples/gateway-demo")
-	g, err := gateway.New(ctx, gateway.Config{
-		ParCommand: []string{"par", "run", "--package", demo},
-		Resource:   resource,
-		Issuer:     as.Issuer, // JWKS discovered from issuer metadata
-		Scopes:     []string{"mcp:tools"},
-	})
+	cfg.Resource = "http://" + gwTS.Listener.Addr().String() + "/mcp"
+	cfg.Issuer = as.Issuer
+	cfg.Scopes = []string{"mcp:tools"}
+	g, err := gateway.New(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +65,16 @@ func setup(t *testing.T) (string, *mockas.Server) {
 	gwTS.Config.Handler = g.Handler()
 	gwTS.Start()
 	t.Cleanup(gwTS.Close)
-	return resource, as
+	return cfg.Resource, as
+}
+
+// jwksURL serves as's JWK Set and returns its URL, for tests that don't
+// need the whole authorization server.
+func jwksURL(t *testing.T, as *mockas.Server) string {
+	t.Helper()
+	ts := httptest.NewServer(as.Handler())
+	t.Cleanup(ts.Close)
+	return ts.URL + "/jwks"
 }
 
 func post(t *testing.T, url, token string) *http.Response {
@@ -161,7 +174,7 @@ func TestToolsThroughGateway(t *testing.T) {
 		}
 		names = append(names, tool.Name)
 	}
-	if strings.Join(names, ",") != "echo,wait,whoami" {
+	if strings.Join(names, ",") != "echo,ticks,wait,whoami" {
 		t.Errorf("tools = %v", names)
 	}
 
@@ -263,5 +276,70 @@ func TestLongCallProgressAndConcurrency(t *testing.T) {
 		if p.ProgressToken != "client-token-42" || p.Progress != float64(i+1) || p.Message != fmt.Sprintf("%d/3 seconds", i+1) {
 			t.Errorf("progress[%d] = %+v", i, p)
 		}
+	}
+}
+
+func connect(t *testing.T, resource, token string) *mcp.ClientSession {
+	t.Helper()
+	client := mcp.NewClient(&mcp.Implementation{Name: "e2e", Version: "0"}, nil)
+	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   resource,
+		HTTPClient: &http.Client{Transport: bearer{token}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cs.Close() })
+	return cs
+}
+
+// The demo's background clock keeps counting between calls, and tools see it.
+func TestBackgroundWorker(t *testing.T) {
+	resource, as := setup(t)
+	tok, _ := as.Mint("alice", resource, []string{"mcp:tools"}, time.Hour)
+	cs := connect(t, resource, tok)
+
+	ticks := func() int {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "ticks"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		text := res.Content[0].(*mcp.TextContent).Text
+		if _, err := fmt.Sscanf(text, "The clock has ticked %d times.", &n); err != nil {
+			t.Fatalf("ticks = %q", text)
+		}
+		return n
+	}
+	first := ticks()
+	time.Sleep(2500 * time.Millisecond)
+	second := ticks()
+	if d := second - first; d < 2 || d > 3 {
+		t.Errorf("clock advanced by %d in 2.5s (from %d to %d), want 2 or 3", d, first, second)
+	}
+}
+
+// Closing the gateway closes Par's stdin; Par stops its workers at their next
+// checkpoint and exits, well before the SDK would resort to SIGTERM (5s).
+func TestShutdownIsPrompt(t *testing.T) {
+	if _, err := exec.LookPath("par"); err != nil {
+		t.Skip("par is not installed")
+	}
+	as, _ := mockas.New("http://127.0.0.1:1") // the JWKS URL is given, so the issuer isn't contacted
+	demo, _ := filepath.Abs("../examples/gateway-demo")
+	g, err := gateway.New(context.Background(), gateway.Config{
+		ParCommand: []string{"par", "run", "--package", demo},
+		Resource:   "http://127.0.0.1:1/mcp",
+		Issuer:     as.Issuer,
+		JWKSURL:    jwksURL(t, as),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond) // let the clock tick a little
+	start := time.Now()
+	g.Close()
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("Close took %v; Par didn't exit on its own", d)
 	}
 }
