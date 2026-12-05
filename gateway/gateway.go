@@ -8,6 +8,7 @@
 // it serves RFC 9728 protected resource metadata, rejects requests without a
 // valid bearer token (401 + WWW-Authenticate), and verifies JWT access tokens
 // against the authorization server's JWKS, including the audience (RFC 8707).
+// Config.Verifier replaces JWT verification, e.g. for opaque tokens.
 //
 // The caller's identity is passed to backends in the request's _meta under MetaKey.
 // The token itself is never forwarded.
@@ -64,11 +65,25 @@ type Config struct {
 	// Resource is the canonical URL of the MCP endpoint, e.g. "https://mcp.example.com/mcp".
 	// Access tokens must carry it in their "aud" claim.
 	Resource string
-	// Issuer is the authorization server's issuer identifier.
+	// Issuer is the authorization server's issuer identifier. It is advertised
+	// in the protected resource metadata so clients can find the authorization
+	// server. Required unless Verifier is set.
 	Issuer string
 	// JWKSURL is the authorization server's JWK Set. If empty, it is discovered
 	// from the issuer's metadata (RFC 8414 / OpenID Connect Discovery).
+	// Ignored when Verifier is set.
 	JWKSURL string
+	// Verifier, if set, replaces the built-in JWT verification, e.g. to accept
+	// opaque tokens checked by token introspection (RFC 7662) or a database
+	// lookup. It must reject tokens not issued for Resource, and should return
+	// an error wrapping auth.ErrInvalidToken for bad tokens (other errors become
+	// 500). The returned TokenInfo's UserID and Scopes are passed to backends
+	// under MetaKey, and Scopes is checked against Scopes. No JWKS is fetched.
+	Verifier auth.TokenVerifier
+	// AllowMissingExpiration accepts tokens whose TokenInfo has no Expiration.
+	// By default such tokens are rejected. Only useful with Verifier, for
+	// tokens whose lifetime is checked by the verifier itself.
+	AllowMissingExpiration bool
 	// Scopes are required on every request. ScopesSupported is advertised in the metadata.
 	Scopes          []string
 	ScopesSupported []string
@@ -92,8 +107,11 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 	if len(cfg.ParCommand) > 0 {
 		cfg.Backends = append(cfg.Backends, Backend{Name: "par", Command: cfg.ParCommand})
 	}
-	if len(cfg.Backends) == 0 || cfg.Resource == "" || cfg.Issuer == "" {
-		return nil, errors.New("gateway: at least one backend, Resource and Issuer are required")
+	if len(cfg.Backends) == 0 || cfg.Resource == "" {
+		return nil, errors.New("gateway: at least one backend and Resource are required")
+	}
+	if cfg.Verifier == nil && cfg.Issuer == "" {
+		return nil, errors.New("gateway: Issuer is required unless Verifier is set")
 	}
 	for i, b := range cfg.Backends {
 		if len(b.Command) == 0 {
@@ -106,6 +124,26 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
+	verify := cfg.Verifier
+	if verify == nil {
+		var err error
+		if verify, err = jwtVerifier(ctx, &cfg); err != nil {
+			return nil, err
+		}
+	}
+
+	g := &Gateway{cfg: cfg}
+	if err := g.start(ctx); err != nil {
+		g.Close()
+		return nil, err
+	}
+	g.handler = g.buildHandler(verify)
+	return g, nil
+}
+
+// jwtVerifier builds the default verifier: JWTs signed by the issuer's keys,
+// discovering the JWKS URL from the issuer's metadata if it is not set.
+func jwtVerifier(ctx context.Context, cfg *Config) (auth.TokenVerifier, error) {
 	if cfg.JWKSURL == "" {
 		meta, err := auth.GetAuthServerMetadata(ctx, cfg.Issuer, cfg.HTTPClient)
 		if err != nil {
@@ -120,14 +158,7 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	g := &Gateway{cfg: cfg}
-	if err := g.start(ctx); err != nil {
-		g.Close()
-		return nil, err
-	}
-	g.handler = g.buildHandler(verifier.Verify)
-	return g, nil
+	return verifier.Verify, nil
 }
 
 // start connects to every backend and registers their tools on one server.
@@ -225,9 +256,13 @@ func (g *Gateway) buildHandler(verify auth.TokenVerifier) http.Handler {
 	if len(scopes) == 0 {
 		scopes = g.cfg.Scopes
 	}
+	var authServers []string
+	if g.cfg.Issuer != "" {
+		authServers = []string{g.cfg.Issuer}
+	}
 	metadata := auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
 		Resource:               g.cfg.Resource,
-		AuthorizationServers:   []string{g.cfg.Issuer},
+		AuthorizationServers:   authServers,
 		ScopesSupported:        scopes,
 		BearerMethodsSupported: []string{"header"},
 		ResourceName:           g.name,
@@ -238,8 +273,9 @@ func (g *Gateway) buildHandler(verify auth.TokenVerifier) http.Handler {
 		&mcp.StreamableHTTPOptions{Stateless: true, Logger: g.cfg.Logger},
 	)
 	requireToken := auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{
-		ResourceMetadataURL: metadataURL,
-		Scopes:              g.cfg.Scopes,
+		ResourceMetadataURL:    metadataURL,
+		Scopes:                 g.cfg.Scopes,
+		AllowMissingExpiration: g.cfg.AllowMissingExpiration,
 	})
 
 	mux := http.NewServeMux()

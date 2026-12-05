@@ -20,6 +20,33 @@ MCP クライアント ──HTTP(S) + Bearer──▶ par-mcp-gateway ──std
 
 Par 側では `Mcp.ToolWithMeta` と `Mcp.Caller(meta)` で呼び出し元を読めます（`examples/gateway-demo` の `whoami`）。
 
+## JWT 以外のトークン（ライブラリとして使う場合）
+
+opaque トークン（例: `a_...`）をトークンイントロスペクション（RFC 7662）や DB 照会で確かめたいときは、Go から `gateway.New` を呼び、`Config.Verifier` に検証関数を渡します。指定すると組み込みの JWT 検証は使われず、JWKS も取りに行かず、`Issuer` も必須でなくなります。
+
+```go
+g, err := gateway.New(ctx, gateway.Config{
+	Backends: backends,
+	Resource: "https://mcp.example.com/mcp",
+	Issuer:   "https://auth.example.com", // 任意。メタデータの authorization_servers に載る
+	Scopes:   []string{"mcp:tools"},
+	Verifier: func(ctx context.Context, token string, r *http.Request) (*auth.TokenInfo, error) {
+		acct, ok := lookup(ctx, token) // 自前の照会
+		if !ok {
+			return nil, fmt.Errorf("unknown token: %w", auth.ErrInvalidToken) // → 401
+		}
+		return &auth.TokenInfo{UserID: acct.ID, Scopes: acct.Scopes, Expiration: acct.Expiry}, nil
+	},
+})
+```
+
+- 返した `UserID` と `Scopes` が `_meta` の呼び出し元になり、`Scopes` は `Config.Scopes` と照らして足りなければ `403` になる
+- 無効なトークンには `auth.ErrInvalidToken` を包んだエラーを返す。それ以外のエラーは `500` になる
+- **audience の確認は Verifier の責任**。そのトークンがこのリソース向けに発行されたものかを確かめること
+- `Expiration` がゼロのトークンは既定で拒否する。有効期限を Verifier 側で管理するなら `AllowMissingExpiration: true` にする
+- `Issuer` を省くとメタデータに `authorization_servers` が載らないため、MCP クライアントは認可サーバーを自動では見つけられない。トークンを別の経路で配る場合向け
+- コマンド（`par-mcp-gateway`）は今のところ JWT のみ対応
+
 ## 複数のサーバーを束ねる
 
 runner など、Par 以外の言語（Rust、Ruby、Racket、Rhombus など）で書いた stdio の MCP サーバーも、まとめて1つのエンドポイントとして公開できます。各サーバーのツールは1つの一覧に合わさり、呼び出しはそのツールを持つサーバーに転送されます。認証済みの呼び出し元（`_meta`）と progress の中継は、どのサーバーにも同じように効きます。

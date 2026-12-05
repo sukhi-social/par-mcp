@@ -116,7 +116,7 @@ racket examples/polyglot/clients/racket-client.rkt examples/echo
 ## OAuth で保護して公開する（`gateway/`）
 
 `gateway/` は Go 公式 SDK で書いたゲートウェイです。Par の stdio サーバーを子プロセスとして起動し、
-OAuth 2.1 のリソースサーバー（メタデータ、401/403、JWT 検証）として HTTP で公開します。
+OAuth 2.1 のリソースサーバー（メタデータ、401/403、JWT 検証。Go から使えば `Config.Verifier` で opaque トークンなど任意の検証に差し替え可）として HTTP で公開します。
 検証済みの呼び出し元は `_meta` で Par に渡るので、`Mcp.ToolWithMeta` と `Mcp.Caller` で読めます。詳しくは `gateway/README.md` を参照してください。
 
 ## テスト

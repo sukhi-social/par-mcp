@@ -159,6 +159,7 @@ npx @modelcontextprotocol/inspector --cli par run --package examples/echo --meth
 
 - runs your Par server as a child process over stdio;
 - acts as an OAuth 2.1 resource server: it serves RFC 9728 metadata, answers `401` or `403` with `WWW-Authenticate`, and checks the token's signature, issuer, audience (RFC 8707), expiry, and scopes against your authorization server's JWKS;
+- accepts other kinds of token, such as opaque tokens checked by introspection or a database lookup, if you plug in your own verifier (`Config.Verifier`, when used as a Go library);
 - passes the verified caller to Par in `_meta`, and never forwards the token itself;
 - can front several stdio servers at once, such as runners written in Rust, Ruby, or Racket, and present them as one tool list (`-config gateway.json`; see `examples/runners`).
 
@@ -190,7 +191,7 @@ The other two are demonstrated in `examples/polyglot`:
 | Tools | `tools/list`, `tools/call`, text content, `isError` results, progress notifications |
 | Resources, prompts, image content | Not yet |
 | Transports | stdio, stateless Streamable HTTP (JSON responses, no SSE or sessions). The gateway adds SSE, which streams progress |
-| Authorization | Through `gateway/` (JWT via JWKS). Token introspection is not implemented yet |
+| Authorization | Through `gateway/`: JWT via JWKS built in, or any token with a custom `Config.Verifier` (e.g. introspection), which you write in Go |
 | Background work | `Worker`s run alongside stdio requests and stop cooperatively at shutdown |
 | Concurrency | stdio handles requests concurrently and writes output as soon as it's ready. `HttpTransport` is not yet verified under concurrent load. Cancellation (`notifications/cancelled`) is ignored |
 
