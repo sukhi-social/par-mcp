@@ -46,9 +46,14 @@ export {
   // Like `Call`, with the text content joined by newlines.
   dec CallText : [Json, String, Json] Try<String, String>
 
-  // The absolute path of a relative path under the gateway's root directory.
-  // Fails if the path would leave the root (also through symlinks).
+  // The absolute path of a relative path under the gateway's default root.
+  // Fails if the path would leave the root (also through symlinks). If the
+  // root is per caller (`"data/{sub}"`), this is under the caller's own
+  // directory, so a path built wrongly can't reach another caller's files.
   dec ResolvePath : [Json, String] Try<String, String>
+
+  // Like `ResolvePath`, under the named root, e.g. a shared one.
+  dec ResolvePathIn : [Json, String, String] Try<String, String>
 
   // Takes the named lock, waiting up to 30 seconds, and returns a lease.
   // Locks are shared by all backends. A lease still held when the current
@@ -98,6 +103,11 @@ def Call = [meta, name, args] catch e => .err e in do {
 def CallText = [meta, name, args] Call(meta, name, args)->Try.Map(box [content] Text(content))
 
 def ResolvePath = [meta, path] CallText(meta, "host.resolve_path", Mcp.Obj(*(("path") .string path)))
+
+def ResolvePathIn = [meta, root, path] CallText(meta, "host.resolve_path", Mcp.Obj(*(
+  ("path") .string path,
+  ("root") .string root,
+)))
 
 def Lock = [meta, name] CallText(meta, "host.lock", Mcp.Obj(*(("name") .string name)))
 

@@ -19,11 +19,13 @@
 //	    {"name": "hako", "command": ["hako-mcp"], "toolPrefix": "hako_"}
 //	  ],
 //	  "hostApi": true,
-//	  "root": "data"
+//	  "roots": {"default": "data/{sub}", "shared": "data/shared"}
 //	}
 //
 // "hostApi" lets backends call each other's tools, resolve paths under
-// "root" and take locks through the gateway (see gateway.HostKey).
+// "roots" and take locks through the gateway (see gateway.HostKey). A root
+// with {sub} is each caller's own directory. "root": "dir" is shorthand for
+// "roots": {"default": "dir"}.
 package main
 
 import (
@@ -46,9 +48,11 @@ type fileConfig struct {
 	Name    string            `json:"name"`
 	Version string            `json:"version"`
 	Servers []gateway.Backend `json:"servers"`
-	// HostAPI and Root: see gateway.Config. Root is relative to the file.
-	HostAPI bool   `json:"hostApi"`
-	Root    string `json:"root"`
+	// HostAPI, Root and Roots: see gateway.Config. Directories are relative
+	// to the file.
+	HostAPI bool              `json:"hostApi"`
+	Root    string            `json:"root"`
+	Roots   map[string]string `json:"roots"`
 }
 
 func main() {
@@ -79,6 +83,11 @@ func main() {
 		if fc.Root != "" && !filepath.IsAbs(fc.Root) {
 			fc.Root = filepath.Join(base, fc.Root)
 		}
+		for name, dir := range fc.Roots {
+			if !filepath.IsAbs(dir) {
+				fc.Roots[name] = filepath.Join(base, dir)
+			}
+		}
 		for i := range fc.Servers {
 			if !filepath.IsAbs(fc.Servers[i].Dir) {
 				fc.Servers[i].Dir = filepath.Join(base, fc.Servers[i].Dir)
@@ -108,6 +117,7 @@ func main() {
 		Scopes:     strings.Fields(*scopes),
 		HostAPI:    fc.HostAPI || *hostAPI,
 		Root:       fc.Root,
+		Roots:      fc.Roots,
 		Logger:     logger,
 	})
 	if err != nil {

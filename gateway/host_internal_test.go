@@ -42,7 +42,7 @@ func TestResolveUnder(t *testing.T) {
 func testHost(t *testing.T) *host {
 	t.Helper()
 	g := &Gateway{cfg: Config{Logger: discard()}}
-	h, err := newHost(g, "")
+	h, err := newHost(g, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

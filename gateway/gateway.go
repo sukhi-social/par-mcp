@@ -88,12 +88,18 @@ type Config struct {
 	ScopesSupported []string
 	// HostAPI lets backends call back into the gateway while they handle a
 	// call: to call any other backend's tool (as the same caller), to resolve
-	// paths under Root, and to take named locks. Each forwarded call carries a
+	// paths under Roots, and to take named locks. Each forwarded call carries a
 	// loopback URL and a token valid only until that call returns, in _meta
 	// under HostKey.
 	HostAPI bool
-	// Root is the directory that the host API's host.resolve_path resolves
-	// relative paths under. Empty disables host.resolve_path.
+	// Roots are the directories that the host API's host.resolve_path
+	// resolves relative paths under, by name. A directory may contain {sub}
+	// as a whole path segment, e.g. "data/{sub}": each caller then gets its
+	// own directory, named after its subject and created on first use, and
+	// can't reach another caller's through that root. The part before {sub}
+	// must exist. With no roots, host.resolve_path is disabled.
+	Roots map[string]string
+	// Root is shorthand for Roots["default"], the root used when none is named.
 	Root string
 	// HTTPClient is used for discovery and JWKS fetches. Defaults to http.DefaultClient.
 	HTTPClient *http.Client
@@ -155,7 +161,11 @@ func New(ctx context.Context, cfg Config) (*Gateway, error) {
 	g := &Gateway{cfg: cfg, owner: map[string]*backend{}}
 	g.life, g.stop = context.WithCancel(context.WithoutCancel(ctx))
 	if cfg.HostAPI {
-		h, err := newHost(g, cfg.Root)
+		roots, err := mergeRoots(cfg.Root, cfg.Roots)
+		if err != nil {
+			return nil, err
+		}
+		h, err := newHost(g, roots)
 		if err != nil {
 			return nil, err
 		}

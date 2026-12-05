@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,8 +30,10 @@ import (
 //
 //   - any tool of any backend, under the name clients see. The call is made as
 //     the same caller, so the callee sees the same identity under MetaKey;
-//   - host.resolve_path {"path"}: the absolute path of a relative path under
-//     Config.Root, refusing paths that escape it (also through symlinks);
+//   - host.resolve_path {"path", "root"?}: the absolute path of a relative
+//     path under a root of Config.Roots ("default" if not named), refusing
+//     paths that escape it (also through symlinks). A root containing {sub}
+//     is the caller's own directory;
 //   - host.lock {"name", "waitSeconds"?} and host.unlock {"lease"}: named
 //     locks shared by all backends. host.lock waits for the lock (30 seconds
 //     by default) and returns a lease. Leases still held when the call that
@@ -54,7 +57,7 @@ var keepAliveEvery = 5 * time.Second
 // host serves the host API.
 type host struct {
 	url    string
-	root   string
+	roots  map[string]*root
 	server *mcp.Server
 	http   *http.Server
 
@@ -75,16 +78,10 @@ type lease struct {
 	call *hostCall
 }
 
-func newHost(g *Gateway, root string) (*host, error) {
-	if root != "" {
-		abs, err := filepath.Abs(root)
-		if err != nil {
-			return nil, fmt.Errorf("gateway: Root: %w", err)
-		}
-		if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
-			return nil, fmt.Errorf("gateway: Root %q is not a directory", root)
-		}
-		root = abs
+func newHost(g *Gateway, templates map[string]string) (*host, error) {
+	roots, err := parseRoots(templates)
+	if err != nil {
+		return nil, err
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -92,7 +89,7 @@ func newHost(g *Gateway, root string) (*host, error) {
 	}
 	h := &host{
 		url:    "http://" + ln.Addr().String() + "/",
-		root:   root,
+		roots:  roots,
 		calls:  map[string]*hostCall{},
 		locks:  map[string]chan struct{}{},
 		leases: map[string]*lease{},
@@ -162,14 +159,21 @@ func callDepth(ti *auth.TokenInfo) int {
 }
 
 func (h *host) addTools() {
-	if h.root != "" {
+	if len(h.roots) > 0 {
+		names := make([]string, 0, len(h.roots))
+		for n := range h.roots {
+			names = append(names, n)
+		}
+		slices.Sort(names)
 		mcp.AddTool(h.server, &mcp.Tool{
-			Name:        "host.resolve_path",
-			Description: "Resolves a relative path under the gateway's root directory to an absolute path. Fails if the path would leave the root.",
-		}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+			Name: "host.resolve_path",
+			Description: "Resolves a relative path under one of the gateway's root directories to an absolute path. " +
+				"Fails if the path would leave the root. Roots: " + strings.Join(names, ", ") + ` (default: "default").`,
+		}, func(_ context.Context, req *mcp.CallToolRequest, in struct {
 			Path string `json:"path"`
+			Root string `json:"root,omitempty"`
 		}) (*mcp.CallToolResult, any, error) {
-			p, err := resolveUnder(h.root, in.Path)
+			p, err := resolveIn(h.roots, in.Root, req.Extra.TokenInfo.UserID, in.Path)
 			if err != nil {
 				return errorResult(err.Error()), nil, nil
 			}

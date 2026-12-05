@@ -163,7 +163,7 @@ npx @modelcontextprotocol/inspector --cli par run --package examples/echo --meth
 - passes the verified caller to Par in `_meta`, and never forwards the token itself;
 - can front several stdio servers at once, such as runners written in Rust, Ruby, or Racket, and present them as one tool list (`-config gateway.json`; see `examples/runners`);
 - restarts a backend that exits, with backoff, and refreshes its tools;
-- optionally lets backends call back while handling a call (the *host API*): call any other backend's tool as the same caller, resolve paths safely under a root directory, and take locks shared by all backends. In Par, use the `Host` module; see `examples/flow`.
+- optionally lets backends call back while handling a call (the *host API*): call any other backend's tool as the same caller, resolve paths safely under named root directories (including one per caller, such as `data/{sub}`, so a wrongly built path can't reach another account's files), and take locks shared by all backends. In Par, use the `Host` module; see `examples/flow`.
 
 ```bash
 cd gateway && go build -o par-mcp-gateway ./cmd/par-mcp-gateway
