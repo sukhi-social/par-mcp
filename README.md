@@ -1,5 +1,7 @@
 # par-mcp
 
+English | [日本語](README.ja.md)
+
 Write [Model Context Protocol](https://modelcontextprotocol.io/) servers in [Par](https://github.com/par-team/par-lang), and let Claude and other AI clients use your Par code as tools.
 
 ```par
